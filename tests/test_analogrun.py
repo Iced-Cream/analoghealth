@@ -416,6 +416,18 @@ class SessionTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.s.step(bad)
 
+    def test_program_change(self):
+        self.s.run('pc 1 0; pc 16 127; pc 3 5')
+        self.assertEqual(self.unit.short, [(0xC0, 0), (0xCF, 127), (0xC2, 5)])
+        for bad in ('pc 1 128', 'pc 0 1', 'pc 17 1', 'pc 1', 'pc 1 2 3'):
+            with self.assertRaises(ValueError, msg=bad):
+                self.s.step(bad)
+        din = FakeDin()
+        s = analogrun.Session(self.unit, self.tmp.name, din)
+        s.run('pc 2 9 din')
+        self.assertEqual(din.got, [bytes((0xC1, 9))])
+        self.assertEqual(self.unit.short, [(0xC0, 0), (0xCF, 127), (0xC2, 5)])
+
     def test_din_short_messages(self):
         din = FakeDin()
         s = analogrun.Session(self.unit, self.tmp.name, din)

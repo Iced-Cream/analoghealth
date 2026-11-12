@@ -376,8 +376,12 @@ class Session:
         else:
             raise ValueError('at CH VAL or at CH NOTE VAL')
 
+    def program(self, ch, prog, tap=None):
+        """pc CH PROG: a program change (two bytes)."""
+        (tap or self.port).send_short(0xC0 | channel(ch), data7(prog))
+
     def short_leg(self, a):
-        """A cc/nrpn/note/bend/at step's words -> (its Tap, the numbers). A trailing din
+        """A cc/nrpn/note/bend/at/pc step's words -> (its Tap, the numbers). A trailing din
         sends into the unit's DIN MIDI input (--din) instead of USB."""
         if a and a[-1].lower() == 'din':
             if self.din is None:
@@ -523,13 +527,13 @@ class Session:
                     fh.write(diff_png(got.w, got.h, diff))
                 raise AssertionError('screen differs from %s: %s (saved %s-got.png, -diff.png)'
                                      % (ref, text, os.path.basename(stem)))
-        elif op in ('cc', 'nrpn', 'note', 'bend', 'at'):
+        elif op in ('cc', 'nrpn', 'note', 'bend', 'at', 'pc'):
             tap, n = self.short_leg(a)
-            want = {'cc': (3,), 'nrpn': (4,), 'note': (3, 4), 'bend': (2,), 'at': (2, 3)}[op]
+            want = {'cc': (3,), 'nrpn': (4,), 'note': (3, 4), 'bend': (2,), 'at': (2, 3), 'pc': (2,)}[op]
             if len(n) not in want:
                 raise ValueError('%s: %s numbers, not %d' % (op, ' or '.join(map(str, want)), len(n)))
             {'cc': self.cc, 'nrpn': self.nrpn, 'note': self.note, 'bend': self.bend,
-             'at': self.aftertouch}[op](*n, tap=tap)
+             'at': self.aftertouch, 'pc': self.program}[op](*n, tap=tap)
         elif op == 'wait':
             time.sleep(float(a[0]))
         elif op == 'key-wait':
