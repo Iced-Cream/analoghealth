@@ -37,7 +37,7 @@ Steps (one per line or separated by ';'; '#' starts a comment):
     try STEP...           a readout step (ping, dump, peek-set, stats, shot) that may get no
                           answer: a timeout is logged as "try: no answer: ..." and the run
                           goes on; it checks nothing (not an assertion)
-    hold KEY [MS]        press; the firmware lets go after MS (default its maximum, 2 s);
+    hold KEY [MS]         press; the firmware lets go after MS (default its maximum, 2 s);
                           key revision 5 holds up to 4 keys at once, each with its own MS
     release KEY
     keys SEQ              as analogusb.py keys: 'GLOBAL,DOWN,FUNC(YES)'; with key revision 5,
