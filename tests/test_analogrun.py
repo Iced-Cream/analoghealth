@@ -791,6 +791,39 @@ class DriverErrorTest(unittest.TestCase):
         self.assertIn('Stuck', self.s.port_gone)
         self.assertIn('try: no answer: ping (not sent', out)
 
+    def test_c1s_hand_steps_after_it_send_nothing(self):
+        # C1's check f: the key, the tried reads, a wait, then the person's listen step (hardware
+        # path: a host removes the flag file when they have finished). listen closes the session
+        # first, which must not touch the given-up port.
+        import threading
+        self.s._keys = DriverErrorKeys(self.events)
+        flag = Path(self.tmp.name, 'listen.flag')
+
+        def finish():
+            for _ in range(200):
+                if flag.exists():
+                    flag.unlink()
+                    return
+                time.sleep(0.01)
+        t = threading.Thread(target=finish)
+        t.start()
+        saved = os.environ.get('ANALOGRUN_LISTEN_FILE')
+        os.environ['ANALOGRUN_LISTEN_FILE'] = str(flag)
+        try:
+            out = self.run_steps('tap-noreply YES\ntry shot f.png\ntry ping\ntry dump 0x45660130 348 k1.bin\n'
+                                 'wait 0\nlisten the A4 screen after UI CRASH. allowed: look only. needs: the key.\n'
+                                 'say section done')
+        finally:
+            t.join(5)
+            if saved is None:
+                os.environ.pop('ANALOGRUN_LISTEN_FILE', None)
+            else:
+                os.environ['ANALOGRUN_LISTEN_FILE'] = saved
+        self.assertIn('finished listening', out)
+        self.assertIn('section done', out)
+        self.assertEqual(self.unit.sent, [])
+        self.assertEqual(self.events, [('tap', 'YES', None)])
+
     def test_a_plain_step_after_it_still_fails(self):
         self.s._keys = DriverErrorKeys(self.events)
         self.run_steps('tap-noreply YES')
