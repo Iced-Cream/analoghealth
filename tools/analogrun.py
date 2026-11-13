@@ -29,7 +29,15 @@ Ping) picks its SysEx device byte.
 Steps (one per line or separated by ';'; '#' starts a comment):
 
     tap KEY [MS]          press and release (analoghealth build)
-    hold KEY [MS]         press; the firmware lets go after MS (default its maximum, 2 s);
+    tap-noreply KEY [MS]  press and release KEY where the unit may never answer (a key that
+                          crashes the firmware): no answer is logged as "no answer
+                          (expected)", not a failure; the key session is then given up
+                          (a cancel is tried first, so no key stays held if the unit still
+                          takes it), and later steps should be `try` readouts only
+    try STEP...           a readout step (ping, dump, peek-set, stats, shot) that may get no
+                          answer: a timeout is logged as "try: no answer: ..." and the run
+                          goes on; it checks nothing (not an assertion)
+    hold KEY [MS]        press; the firmware lets go after MS (default its maximum, 2 s);
                           key revision 5 holds up to 4 keys at once, each with its own MS
     release KEY
     keys SEQ              as analogusb.py keys: 'GLOBAL,DOWN,FUNC(YES)'; with key revision 5,
@@ -171,6 +179,10 @@ def dump_request(kind, number=0, device=RYTM):
         raise ValueError('number 0..127')
     return bytes([0xF0, 0x00, 0x20, 0x3C, device, 0x00, kind, 0x01, 0x01, number,
                   0x00, 0x00, 0x00, 0x05, 0xF7])
+
+
+# the steps `try` may wrap: readouts only, which change nothing on the unit
+TRY_OPS = ('ping', 'dump', 'peek-set', 'stats', 'shot')
 
 
 def channel(ch):
@@ -415,6 +427,26 @@ class Session:
     def key_steps(self, text):
         play_sequence(self.keys, key_sequence(text))
 
+    def tap_noreply(self, key, ms=None):
+        """tap-noreply KEY [MS]: a tap the unit may never answer (a key that stops the firmware).
+        The tap is one request (the firmware presses and lets go itself), so a unit that takes it
+        holds nothing afterwards. No answer is expected, not a failure: a cancel is then tried
+        (so no key stays held if the unit still answers), and the key session is given up, so
+        closing the session does not wait on a unit that no longer answers."""
+        try:
+            self.keys.tap(key, ms)
+        except TimeoutError as e:
+            say('  tap-noreply %s: no answer (expected): %s' % (key, e))
+            keys, self._keys = self._keys, None
+            if keys is not None:
+                try:
+                    keys.cancel()
+                    say('  tap-noreply: key session cancelled, no key held')
+                except (TimeoutError, ValueError, RuntimeError) as e:
+                    say('  tap-noreply: key session not cancelled (no answer): %s' % e)
+            return
+        say('  tap-noreply %s: the unit answered (the tap completed)' % key)
+
     def step(self, line):
         words = shlex.split(line, comments=True)
         if not words:
@@ -423,6 +455,19 @@ class Session:
         num = lambda s: int(s, 0)
         if op == 'tap':
             self.keys.tap(a[0], num(a[1]) if len(a) > 1 else None)
+        elif op == 'tap-noreply':
+            if not 1 <= len(a) <= 2:
+                raise ValueError('tap-noreply KEY [MS]')
+            self.tap_noreply(a[0], num(a[1]) if len(a) > 1 else None)
+        elif op == 'try':
+            if not a:
+                raise ValueError('try STEP...: a readout step (%s)' % ', '.join(TRY_OPS))
+            if a[0].lower() not in TRY_OPS:
+                raise ValueError('try %s: try runs a readout step only (%s)' % (a[0], ', '.join(TRY_OPS)))
+            try:
+                self.step(shlex.join(a))
+            except TimeoutError as e:
+                say('  try: no answer: %s (%s)' % (shlex.join(a), e))
         elif op == 'hold':
             self.keys.press(a[0], num(a[1]) if len(a) > 1 else None)
         elif op == 'release':

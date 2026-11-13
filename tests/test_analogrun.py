@@ -510,6 +510,22 @@ class SessionTest(unittest.TestCase):
             self.s.step('ping')
         self.assertIn("ping: product 0x10 'Analog Rytm MKII', OS 1.74", out.getvalue())
 
+    def test_try_readouts_on_a_unit_that_answers(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run('try ping; try shot t.png')
+        self.assertIn("ping: product 0x10 'Analog Rytm MKII'", out.getvalue())
+        self.assertNotIn('no answer', out.getvalue())
+        self.assertTrue(Path(self.tmp.name, 't.png').exists())
+
+    def test_try_is_for_readouts_only(self):
+        for bad in ('try', 'try tap NO', 'try cc 1 7 100', 'try try ping', 'try send x.syx'):
+            with self.assertRaisesRegex(ValueError, 'try'):
+                self.s.step(bad)
+        self.assertEqual(self.unit.short, [])
+        with self.assertRaisesRegex(ValueError, r'tap-noreply KEY \[MS\]'):
+            self.s.step('tap-noreply')
+
     def test_syx_files_and_compare(self):
         two = [KIT[0], make_kit('X', 1)]
         path = Path(self.tmp.name, 'k.syx')
@@ -548,6 +564,133 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), bytes(100))
         with self.assertRaises(SystemExit):
             run('clear', '/projects/1', str(backup))
+
+
+class DeadUnit(FakeUnit):
+    """A unit whose firmware has stopped: every request is sent, nothing ever answers."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def send(self, data):
+        self.sent.append(bytes(data))
+
+    def receive(self, seconds=1.0, until=None):
+        if until:
+            until([])
+        return []
+
+
+class DeadKeys:
+    """A key session whose tap is sent and never answered, nor its cancel."""
+
+    def __init__(self, events, answers=False):
+        self.events, self.answers = events, answers
+
+    def tap(self, key, ms=None):
+        self.events.append(('tap', key, ms))
+        if not self.answers:
+            raise TimeoutError('key cleanup or action still pending; not replayed')
+
+    def cancel(self):
+        self.events.append(('cancel',))
+        if not self.answers:
+            raise TimeoutError('cancel delivery unknown; not replayed, hold lease remains in force')
+
+
+class NoReplyTest(unittest.TestCase):
+    """tap-noreply and try against a unit that never answers (a firmware stopped by the key)."""
+
+    def setUp(self):
+        self.unit = DeadUnit()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = analogrun.Session(self.unit, self.tmp.name)
+        self.events = []
+
+    def run_steps(self, text):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run(text)
+        return out.getvalue()
+
+    def test_tap_noreply_without_an_answer(self):
+        self.s._keys = DeadKeys(self.events)
+        out = self.run_steps('tap-noreply YES 120')
+        self.assertIn('tap-noreply YES: no answer (expected)', out)
+        self.assertIn('key session not cancelled', out)
+        self.assertEqual(self.events, [('tap', 'YES', 120), ('cancel',)])   # a cancel was tried
+        self.assertIsNone(self.s._keys)               # given up: close() waits on nothing
+        self.s.close()
+        self.assertEqual(self.events, [('tap', 'YES', 120), ('cancel',)])
+
+    def test_tap_noreply_that_is_answered(self):
+        self.s._keys = DeadKeys(self.events, answers=True)
+        out = self.run_steps('tap-noreply DOWN')
+        self.assertIn('tap-noreply DOWN: the unit answered', out)
+        self.assertEqual(self.events, [('tap', 'DOWN', None)])
+        self.assertIsNotNone(self.s._keys)
+
+    def test_tap_noreply_opening_the_key_session_gets_no_answer(self):
+        # no key session yet: opening one (RemoteKeys, its caps request) times out on the dead unit
+        out = self.run_steps('tap-noreply YES')
+        self.assertIn('tap-noreply YES: no answer (expected)', out)
+        self.assertTrue(self.unit.sent)               # the request went out
+        self.assertIsNone(self.s._keys)
+
+    def test_try_readouts_get_no_answer_and_the_run_goes_on(self):
+        self.s._keys = DeadKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry ping\ntry dump 0x4565f368 252 k1.bin\n'
+                             'try stats\ntry shot dead.png\nsay still here')
+        self.assertIn('try: no answer: ping', out)
+        self.assertIn('try: no answer: dump 0x4565f368 252 k1.bin', out)
+        self.assertIn('try: no answer: stats', out)
+        self.assertIn('try: no answer: shot dead.png', out)
+        self.assertIn('still here', out)
+        self.assertFalse(Path(self.tmp.name, 'k1.bin').exists())     # nothing read, nothing written
+        self.assertFalse(Path(self.tmp.name, 'dead.png').exists())
+
+    def test_a_plain_readout_still_fails(self):
+        with self.assertRaises(TimeoutError):
+            self.s.step('ping')
+        with self.assertRaises(TimeoutError):
+            self.s.step('dump 0x4565f368 252 k1.bin')
+
+    def test_try_keeps_other_errors(self):
+        with self.assertRaises(ValueError):           # a bad address is the plan's mistake, not silence
+            self.s.step('try dump 0x10 4 x.bin')
+
+    def test_plan_passes_with_no_answers(self):
+        events, unit = self.events, self.unit
+
+        class Port(FakeUnit):
+            def __new__(cls, *_name):
+                return unit
+        saved = analogrun.open_port, analogrun.RemoteKeys
+        analogrun.open_port = Port
+        analogrun.RemoteKeys = lambda diag: DeadKeys(events)
+        self.addCleanup(lambda: (setattr(analogrun, 'open_port', saved[0]),
+                                 setattr(analogrun, 'RemoteKeys', saved[1])))
+        plan = Path(self.tmp.name, 'crash.txt')
+        plan.write_text('name = crash\nemulator = yes\n[crash]\ntap-noreply YES\n'
+                        'try ping\ntry dump 0x4565f368 252 k1.bin\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = analogrun.main(['--quiet', 'run', str(plan)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn('crash on the emulator: PASS', out.getvalue())
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        log = (run / 'log.txt').read_text()
+        self.assertIn('no answer (expected)', log)
+        self.assertIn('try: no answer: ping', log)
+        self.assertIn('try: no answer: dump', log)
+
+    def test_try_in_an_on_fail_section(self):
+        import testplan
+        path = Path(self.tmp.name, 'p.txt')
+        path.write_text('[a]\nwait 0\n[on fail]\ntry ping\ntry dump 0x40000000 4 a.bin\n')
+        self.assertEqual(len(testplan.parse(str(path))[1]), 2)
 
 
 class PlanTest(unittest.TestCase):
