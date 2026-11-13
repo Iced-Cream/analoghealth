@@ -64,6 +64,9 @@ Steps (one per line or separated by ';'; '#' starts a comment):
     bend CH VAL [din]     pitch bend, VAL -8192..8191 (0 = centre)
     at CH VAL [din]       channel aftertouch (pressure) 0-127
     at CH NOTE VAL [din]  polyphonic aftertouch of one note
+    pc CH PROG [din]      program change 0-127
+    spp BEATS             Song Position Pointer (F2 lsb msb), BEATS 0-16383 MIDI beats
+                          (16th notes); USB only
     wait S
     stats                 one analoghealth CPU/DSP/heap line
     dump ADDR LEN FILE    DDR to a file (analoghealth)
@@ -181,6 +184,20 @@ def data7(v):
     if not 0 <= v <= 127:
         raise ValueError('MIDI data byte 0..127, not %d' % v)
     return v
+
+
+def spp_beats(a):
+    """An spp step's words after spp -> BEATS: one integer 0..16383 (as int(x, 0) reads it).
+    USB only: no trailing din."""
+    if len(a) != 1:
+        raise ValueError('spp BEATS: one number 0..16383 (USB only), not %r' % ' '.join(a))
+    try:
+        beats = int(a[0], 0)
+    except ValueError:
+        raise ValueError('spp BEATS: an integer 0..16383, not %r' % a[0]) from None
+    if not 0 <= beats <= 16383:
+        raise ValueError('spp BEATS: 0..16383, not %d' % beats)
+    return beats
 
 
 class Tap:
@@ -380,6 +397,12 @@ class Session:
         """pc CH PROG: a program change (two bytes)."""
         (tap or self.port).send_short(0xC0 | channel(ch), data7(prog))
 
+    def spp(self, beats, tap=None):
+        """spp BEATS: a Song Position Pointer, F2 lsb msb (BEATS in MIDI beats, 16th notes)."""
+        if not 0 <= beats <= 16383:
+            raise ValueError('spp BEATS: 0..16383, not %d' % beats)
+        (tap or self.port).send_short(0xF2, beats & 0x7F, (beats >> 7) & 0x7F)
+
     def short_leg(self, a):
         """A cc/nrpn/note/bend/at/pc step's words -> (its Tap, the numbers). A trailing din
         sends into the unit's DIN MIDI input (--din) instead of USB."""
@@ -534,6 +557,8 @@ class Session:
                 raise ValueError('%s: %s numbers, not %d' % (op, ' or '.join(map(str, want)), len(n)))
             {'cc': self.cc, 'nrpn': self.nrpn, 'note': self.note, 'bend': self.bend,
              'at': self.aftertouch, 'pc': self.program}[op](*n, tap=tap)
+        elif op == 'spp':
+            self.spp(spp_beats(a))
         elif op == 'wait':
             time.sleep(float(a[0]))
         elif op == 'key-wait':

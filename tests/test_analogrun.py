@@ -428,6 +428,44 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(din.got, [bytes((0xC1, 9))])
         self.assertEqual(self.unit.short, [(0xC0, 0), (0xCF, 127), (0xC2, 5)])
 
+    def test_song_position_pointer(self):
+        self.s.run('spp 0; spp 1; spp 127; spp 128; spp 16383; spp 0x80')
+        self.assertEqual(self.unit.short, [(0xF2, 0, 0), (0xF2, 1, 0), (0xF2, 0x7F, 0), (0xF2, 0, 1),
+                                           (0xF2, 0x7F, 0x7F), (0xF2, 0, 1)])
+        for bad in ('spp -1', 'spp 16384', 'spp 1.5', 'spp x', 'spp', 'spp 1 2', 'spp 1 din'):
+            with self.assertRaises(ValueError, msg=bad):
+                self.s.step(bad)
+        self.assertEqual(len(self.unit.short), 6)        # nothing sent for a bad one
+        din = FakeDin()
+        s = analogrun.Session(self.unit, self.tmp.name, din)
+        with self.assertRaises(ValueError):
+            s.step('spp 4 din')                          # USB only
+        self.assertEqual(din.got, [])
+
+    def test_spp_beats_matches_bytes(self):
+        for beats, want in ((0, (0, 0)), (1, (1, 0)), (127, (0x7F, 0)), (128, (0, 1)), (16383, (0x7F, 0x7F))):
+            self.assertEqual(analogrun.spp_beats([str(beats)]), beats)
+            self.assertEqual((beats & 0x7F, beats >> 7), want)
+
+    def test_spp_over_the_emulator_socket(self):
+        """spp reaches an analog-emu style --usb-midi-tcp server (midisock) as the 3 bytes F2 lsb msb."""
+        import socket
+        import midisock
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        port = midisock.Port('tcp:127.0.0.1:%d' % srv.getsockname()[1])
+        self.addCleanup(port.close)
+        conn, _ = srv.accept()
+        self.addCleanup(conn.close)
+        analogrun.Session(port, self.tmp.name).run('spp 0; spp 128; spp 16383')
+        conn.settimeout(5)
+        got = b''
+        while len(got) < 9:
+            got += conn.recv(64)
+        self.assertEqual(got, bytes([0xF2, 0, 0, 0xF2, 0, 1, 0xF2, 0x7F, 0x7F]))
+
     def test_din_short_messages(self):
         din = FakeDin()
         s = analogrun.Session(self.unit, self.tmp.name, din)
@@ -544,6 +582,14 @@ class PlanTest(unittest.TestCase):
         rc, out = self.run_plan('name = l\nemulator = yes\n[play]\ncc 1 7 100\nlisten the kick\ncc 1 7 90\n')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.unit.short, [(0xB0, 7, 100), (0xB0, 7, 90)])
+
+    def test_plan_with_spp(self):
+        rc, out = self.run_plan('name = s\nemulator = yes\n[pos]\nspp 0\nspp 128\nspp 16383\n')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.unit.short, [(0xF2, 0, 0), (0xF2, 0, 1), (0xF2, 0x7F, 0x7F)])
+        rc, out = self.run_plan('name = s\nemulator = yes\n[pos]\nspp 16384\n')
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(len(self.unit.short), 3)           # the bad one sent nothing
 
     def test_record_then_compare(self):
         head = 'name = home check\nemulator = yes\nrefs = refs\n'
