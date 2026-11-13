@@ -186,6 +186,14 @@ class Port:
             time.sleep(0.002)
         return msgs
 
+    def abandon(self, reason='given up'):
+        """Give the port up without a winmm call (close would call midiOutReset and
+        midiOutClose, which can hang or fail on a port whose unit has stopped): the handles
+        go to the process's end, which midiwatch.exit_if_stuck makes immediate. close() is
+        then a no-op."""
+        self.hin, self.hout = wintypes.HANDLE(), wintypes.HANDLE()
+        midiwatch.abandon(reason)
+
     def close(self):
         # After a hung call every other one would hang behind it (or fail at once): leave the
         # handles to the process's end, which midiwatch.hard_exit makes immediate.

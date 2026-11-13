@@ -693,6 +693,139 @@ class NoReplyTest(unittest.TestCase):
         self.assertEqual(len(testplan.parse(str(path))[1]), 2)
 
 
+class DriverErrorUnit(DeadUnit):
+    """A stopped unit whose MIDI driver fails once the key went out (T290 on Windows:
+    "midiOutLongMsg failed: 1"), with winmidi's abandon and close recorded."""
+
+    def __init__(self, fail_after=0):
+        super().__init__()
+        self.fail_after, self.abandoned, self.closed = fail_after, [], 0
+
+    def send(self, data):
+        if len(self.sent) >= self.fail_after:
+            raise OSError('midiOutLongMsg failed: 1')
+        super().send(data)
+
+    def abandon(self, reason):
+        self.abandoned.append(reason)
+
+    def close(self):
+        self.closed += 1
+
+
+class DriverErrorKeys(DeadKeys):
+    """A key session whose tap goes out and whose next request fails in the driver."""
+
+    def tap(self, key, ms=None):
+        self.events.append(('tap', key, ms))
+        raise OSError('midiOutLongMsg failed: 1')
+
+
+class DriverErrorTest(unittest.TestCase):
+    """tap-noreply and try when the MIDI driver fails after the key (an OSError, not a timeout)."""
+
+    def setUp(self):
+        self.unit = DriverErrorUnit()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = analogrun.Session(self.unit, self.tmp.name)
+        self.events = []
+
+    def run_steps(self, text):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run(text)
+        return out.getvalue()
+
+    def test_a_driver_error_after_the_key_is_no_answer(self):
+        self.s._keys = DriverErrorKeys(self.events)
+        out = self.run_steps('tap-noreply YES 120')
+        self.assertIn('tap-noreply YES: no answer (expected; MIDI driver error): midiOutLongMsg failed: 1', out)
+        self.assertEqual(self.events, [('tap', 'YES', 120)])   # no cancel sent into a failed driver
+        self.assertIsNone(self.s._keys)
+        self.assertEqual(len(self.unit.abandoned), 1)
+        self.assertIn('midiOutLongMsg failed: 1', self.s.port_gone)
+        self.s.close()                                    # waits on nothing, sends nothing
+        self.assertEqual(self.events, [('tap', 'YES', 120)])
+
+    def test_the_try_steps_after_it_send_nothing(self):
+        self.s._keys = DriverErrorKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry shot dead.png\ntry ping\n'
+                             'try dump 0x4565f368 252 k1.bin\nsay still here')
+        for step in ('shot dead.png', 'ping', 'dump 0x4565f368 252 k1.bin'):
+            self.assertIn('try: no answer: %s (not sent: the port was given up' % step, out)
+        self.assertIn('still here', out)
+        self.assertEqual(self.unit.sent, [])
+        self.assertEqual(len(self.unit.abandoned), 1)
+        self.assertFalse(Path(self.tmp.name, 'k1.bin').exists())
+
+    def test_a_driver_error_in_a_try_step_is_no_answer(self):
+        # tap-noreply timed out (the old case); the first try's request then fails in the driver
+        self.s._keys = DeadKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry ping\ntry dump 0x4565f368 252 k1.bin')
+        self.assertIn('tap-noreply YES: no answer (expected)', out)
+        self.assertIn('try: no answer: ping (MIDI driver error: midiOutLongMsg failed: 1)', out)
+        self.assertIn('try: no answer: dump 0x4565f368 252 k1.bin (not sent', out)
+        self.assertEqual(len(self.unit.abandoned), 1)
+
+    def test_a_driver_error_on_the_cancel(self):
+        class CancelFails(DeadKeys):
+            def cancel(self):
+                self.events.append(('cancel',))
+                raise OSError('midiOutLongMsg failed: 1')
+        self.s._keys = CancelFails(self.events)
+        out = self.run_steps('tap-noreply YES')
+        self.assertIn('key session not cancelled (MIDI driver error)', out)
+        self.assertEqual(len(self.unit.abandoned), 1)
+
+    def test_a_hung_call_after_the_key_is_no_answer(self):
+        import midiwatch
+
+        class HungKeys(DeadKeys):
+            def tap(self, key, ms=None):
+                self.events.append(('tap', key, ms))
+                raise midiwatch.Stuck('midiOutLongMsg', 10, 'Windows MIDI did not return from midiOutLongMsg')
+        self.s._keys = HungKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry ping')
+        self.assertIn('no answer (expected; MIDI driver error)', out)
+        self.assertIn('Stuck', self.s.port_gone)
+        self.assertIn('try: no answer: ping (not sent', out)
+
+    def test_a_plain_step_after_it_still_fails(self):
+        self.s._keys = DriverErrorKeys(self.events)
+        self.run_steps('tap-noreply YES')
+        with self.assertRaises(OSError):
+            self.s.step('ping')                           # only try is forgiven
+        with self.assertRaisesRegex(RuntimeError, 'given up'):
+            self.s.step('tap-noreply YES')
+
+    def test_plan_passes_and_the_port_is_not_closed(self):
+        events, unit = self.events, self.unit
+
+        class Port(FakeUnit):
+            def __new__(cls, *_name):
+                return unit
+        saved = analogrun.open_port, analogrun.RemoteKeys
+        analogrun.open_port = Port
+        analogrun.RemoteKeys = lambda diag: DriverErrorKeys(events)
+        self.addCleanup(lambda: (setattr(analogrun, 'open_port', saved[0]),
+                                 setattr(analogrun, 'RemoteKeys', saved[1])))
+        plan = Path(self.tmp.name, 'crash.txt')
+        plan.write_text('name = crash\nemulator = yes\n[crash]\ntap-noreply YES\n'
+                        'try shot k1.png\ntry ping\ntry dump 0x4565f368 252 k1.bin\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = analogrun.main(['--quiet', 'run', str(plan)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn('crash on the emulator: PASS', out.getvalue())
+        self.assertEqual(len(unit.abandoned), 1)
+        self.assertEqual(unit.sent, [])
+        log = (sorted(Path(self.tmp.name, 'runs').iterdir())[-1] / 'log.txt').read_text()
+        self.assertIn('MIDI driver error', log)
+        self.assertIn('try: no answer: ping (not sent', log)
+        self.assertNotIn('closing the key session', log)
+
+
 class PlanTest(unittest.TestCase):
     """analogrun run PLAN against the fake unit: one verdict, a run folder."""
 

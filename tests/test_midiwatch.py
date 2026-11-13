@@ -114,6 +114,16 @@ class WinmidiTest(unittest.TestCase):
         p.close()
         self.assertNotIn('midiOutClose', self.fake.calls)
 
+    def test_abandon_then_close_calls_nothing(self):
+        p = self.opened()
+        saved = midiwatch.WATCHDOG
+        p.abandon('OSError: midiOutLongMsg failed: 1')
+        self.assertEqual(midiwatch.WATCHDOG.abandoned, 'OSError: midiOutLongMsg failed: 1')
+        self.assertIs(midiwatch.WATCHDOG, saved)
+        p.close()
+        for call in ('midiOutReset', 'midiOutClose', 'midiInStop', 'midiInClose'):
+            self.assertNotIn(call, self.fake.calls)
+
     def test_listing_that_hangs(self):
         self.find.stop()
         self.fake.hang.add('midiInGetNumDevs')
@@ -123,6 +133,26 @@ class WinmidiTest(unittest.TestCase):
 
 
 class ExitTest(unittest.TestCase):
+    def test_an_abandoned_port_keeps_the_runs_code(self):
+        # given up after the fault key, with a hung call behind it: the run's own code, at once
+        code = ('import sys, threading; sys.path.insert(0, %r); import midiwatch\n'
+                'threading.Thread(target=threading.Event().wait).start()\n'
+                'w = midiwatch.WATCHDOG = midiwatch.Watchdog(0.1)\n'
+                'try:\n    w.call("midiOutLongMsg", threading.Event().wait)\n'
+                'except midiwatch.Stuck as e:\n    print(e)\n'
+                'midiwatch.abandon("Stuck: after the key")\n'
+                'sys.exit(midiwatch.exit_if_stuck(0))\n' % str(ROOT / 'tools'))
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_abandoned_without_a_hung_call_ends_at_once(self):
+        code = ('import sys, threading; sys.path.insert(0, %r); import midiwatch\n'
+                'threading.Thread(target=threading.Event().wait).start()\n'
+                'midiwatch.abandon("OSError: midiOutLongMsg failed: 1")\n'
+                'sys.exit(midiwatch.exit_if_stuck(1))\n' % str(ROOT / 'tools'))
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1, r.stderr)
+
     def test_a_stuck_process_ends_with_exit_code_4(self):
         # a non-daemon thread would keep a normal exit waiting; hard_exit does not wait
         code = ('import sys, threading; sys.path.insert(0, %r); import midiwatch\n'

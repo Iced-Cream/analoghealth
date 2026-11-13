@@ -325,6 +325,7 @@ class Session:
         self.record_refs = False         # expect-screen saves the screen as the reference
         self._keys = None
         self._device = None
+        self.port_gone = None            # why the port was given up after a tap-noreply (port_lost)
 
     def dump_request(self, kind, number=0):
         """A dump request in this unit's SysEx (its device byte from RPC Ping, once)."""
@@ -339,9 +340,25 @@ class Session:
         return self._keys
 
     def close(self):
+        if self.port_gone:
+            return                       # nothing more goes to a port that was given up
         if self._keys is not None:
             self._keys.cancel()
             self._keys = None
+
+    def port_lost(self, err):
+        """After the key that stops the unit, the MIDI driver failed (e.g. Windows'
+        "midiOutLongMsg failed: 1", an OSError from winmidi) or a winmm call hung: the port is
+        given up. The key session is dropped unsent, later try steps send nothing, and the port's
+        handles go to the process's end (winmidi's abandon), so closing waits on nothing."""
+        if self.port_gone:
+            return
+        self.port_gone = '%s: %s' % (type(err).__name__, err)
+        self._keys = None
+        abandon = getattr(self.port.port, 'abandon', None)
+        if abandon is not None:
+            abandon(self.port_gone)
+        say('  the USB MIDI port is given up (%s): later steps send nothing to it' % self.port_gone)
 
     def path(self, name):
         return name if os.path.isabs(name) else os.path.join(self.out, name)
@@ -433,6 +450,8 @@ class Session:
         holds nothing afterwards. No answer is expected, not a failure: a cancel is then tried
         (so no key stays held if the unit still answers), and the key session is given up, so
         closing the session does not wait on a unit that no longer answers."""
+        if self.port_gone:
+            raise RuntimeError('tap-noreply %s: the port was given up (%s)' % (key, self.port_gone))
         try:
             self.keys.tap(key, ms)
         except TimeoutError as e:
@@ -444,6 +463,15 @@ class Session:
                     say('  tap-noreply: key session cancelled, no key held')
                 except (TimeoutError, ValueError, RuntimeError) as e:
                     say('  tap-noreply: key session not cancelled (no answer): %s' % e)
+                except OSError as e:     # the driver failed on the cancel (see below)
+                    say('  tap-noreply: key session not cancelled (MIDI driver error): %s' % e)
+                    self.port_lost(e)
+            return
+        except OSError as e:
+            # A MIDI driver error after the key (T290: "midiOutLongMsg failed: 1" on the unit,
+            # then midiOutClose hung) or a hung winmm call (midiwatch.Stuck): no answer as well.
+            say('  tap-noreply %s: no answer (expected; MIDI driver error): %s' % (key, e))
+            self.port_lost(e)
             return
         say('  tap-noreply %s: the unit answered (the tap completed)' % key)
 
@@ -464,10 +492,17 @@ class Session:
                 raise ValueError('try STEP...: a readout step (%s)' % ', '.join(TRY_OPS))
             if a[0].lower() not in TRY_OPS:
                 raise ValueError('try %s: try runs a readout step only (%s)' % (a[0], ', '.join(TRY_OPS)))
+            if self.port_gone:
+                say('  try: no answer: %s (not sent: the port was given up: %s)'
+                    % (shlex.join(a), self.port_gone))
+                return
             try:
                 self.step(shlex.join(a))
             except TimeoutError as e:
                 say('  try: no answer: %s (%s)' % (shlex.join(a), e))
+            except OSError as e:         # a MIDI driver error or a hung call: the same, and the port goes
+                say('  try: no answer: %s (MIDI driver error: %s)' % (shlex.join(a), e))
+                self.port_lost(e)
         elif op == 'hold':
             self.keys.press(a[0], num(a[1]) if len(a) > 1 else None)
         elif op == 'release':
