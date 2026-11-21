@@ -83,6 +83,13 @@ Steps (one per line or separated by ';'; '#' starts a comment):
     peek-grown FILE A B C BASEPTR MAXBYTES  the blocks a heap bitmap gained: bits clear
                           in peek-set file A and set in B and C, the units around them
                           read (unit 0 at [BASEPTR]); see peekset.py (analoghealth)
+    drive-put WAV PATH [gap=MS]  upload WAV (16-bit PCM, 48 kHz) to the +Drive file PATH in the
+                          background over this port, MS ms between 8 KB blocks (default 50),
+                          while the next steps run (driveput.py); the write policy's
+                          check_sample_path is asked first; one at a time
+    drive-put-wait S [completed|cut|error|any]  wait up to S seconds for it to end and fail
+                          unless it ended so (default completed); still running after S:
+                          stopped before its next block (cut). The steps' end stops one too.
     send FILE.syx [din]   send the SysEx messages in a file (e.g. a saved dump); din: into
                           the unit's DIN MIDI input (--din), the write policy still asked
                           over USB
@@ -147,6 +154,7 @@ import os
 import shlex
 import struct
 import sys
+import threading
 import time
 
 import elkrpc
@@ -227,6 +235,20 @@ class Tap:
         self.seen = []
         self.since = None                # a list while a capture step is listening
         self.since_short = None          # the same for short messages (a port opened short)
+        # While a drive-put uploads in the background (shared > 0), two threads use the port:
+        # one reads it at a time (_pull), what arrives goes to seen for both, and each thread's
+        # receive returns what arrived since that thread's last send or receive (_cursor).
+        self.shared = 0
+        self._lock = threading.RLock()
+        self._pull = threading.Lock()
+        self._send = threading.Lock()
+        self._cursor = {}
+
+    def share(self, on):
+        with self._lock:
+            self.shared += 1 if on else -1
+            if self.shared == 0:
+                self._cursor.clear()
 
     @property
     def short(self):
@@ -243,12 +265,19 @@ class Tap:
             self.since_short = []
 
     def send(self, data):
-        self.port.send(data)
+        if self.shared:
+            with self._lock:
+                self._cursor[threading.get_ident()] = len(self.seen)
+        with self._send:
+            self.port.send(data)
 
     def send_short(self, *data):
-        self.port.send_short(*data)
+        with self._send:
+            self.port.send_short(*data)
 
     def receive(self, seconds=1.0, until=None):
+        if self.shared:
+            return self._receive_shared(seconds, until)
         msgs = self.port.receive(seconds, until)
         self.seen.extend(msgs)
         if self.since is not None:
@@ -257,6 +286,34 @@ class Tap:
             shorts = self.port.take_short()
             if self.since_short is not None:
                 self.since_short.extend(shorts)
+        return msgs
+
+    def _receive_shared(self, seconds, until):
+        """receive while another thread uses the port too: short reads, one thread at a time,
+        everything kept in seen; -> what arrived since this thread's last send or receive."""
+        tid = threading.get_ident()
+        end = time.monotonic() + seconds
+        with self._lock:
+            cur = self._cursor.get(tid, len(self.seen))
+        while True:
+            with self._pull:
+                got = self.port.receive(min(0.02, max(end - time.monotonic(), 0)))
+                shorts = self.port.take_short() if self.short else []
+            with self._lock:
+                self.seen.extend(got)
+                if self.since is not None:
+                    self.since.extend(got)
+                if self.since_short is not None:
+                    self.since_short.extend(shorts)
+                msgs = self.seen[cur:]
+            if until is not None and until(msgs):
+                break
+            if time.monotonic() >= end:
+                break
+            if not got:
+                time.sleep(0.002)
+        with self._lock:
+            self._cursor[tid] = cur + len(msgs)
         return msgs
 
 
@@ -334,6 +391,7 @@ class Session:
         self._keys = None
         self._device = None
         self.port_gone = None            # why the port was given up after a tap-noreply (port_lost)
+        self.upload = None               # the drive-put running in the background (driveput.Upload)
 
     def device(self):
         """This unit's SysEx device byte (from RPC Ping on its USB port, once)."""
@@ -352,11 +410,24 @@ class Session:
         return self._keys
 
     def close(self):
+        self.end_upload()
         if self.port_gone:
             return                       # nothing more goes to a port that was given up
         if self._keys is not None:
             self._keys.cancel()
             self._keys = None
+
+    def end_upload(self, wait=3.0):
+        """A drive-put still running when the steps end: stopped before its next block, and
+        reported; the port is then the plan's alone again."""
+        up, self.upload = self.upload, None
+        if up is None:
+            return
+        if up.is_alive():
+            up.stopping.set()
+            up.join(wait)
+        self.port.share(False)
+        say('  %s (at the end of the steps)' % up.line())
 
     def port_lost(self, err):
         """After the key that stops the unit, the MIDI driver failed (e.g. Windows'
@@ -453,6 +524,55 @@ class Session:
             return self.din, [int(x, 0) for x in a[:-1]]
         return self.port, [int(x, 0) for x in a]
 
+    def drive_put(self, a):
+        """drive-put WAV PATH [gap=MS]: start uploading WAV (16-bit, 48 kHz) to the +Drive file
+        PATH in the background, over this port, MS apart between blocks (default 50); the next
+        steps run meanwhile. The write policy's check_sample_path is asked first."""
+        import driveput
+        opts = dict(w.split('=', 1) for w in a if '=' in w)
+        a = [w for w in a if '=' not in w]
+        if len(a) != 2 or set(opts) - {'gap'}:
+            raise ValueError('drive-put WAV PATH [gap=MS]')
+        if self.upload is not None:
+            raise ValueError('drive-put: one upload at a time (drive-put-wait ends the one before)')
+        if self.port_gone:
+            raise ValueError('drive-put: the port was given up (%s)' % self.port_gone)
+        driveput.check_path(a[1])
+        body = driveput.body_of(self.path(a[0]))
+        gap = int(opts.get('gap', '50'), 0) / 1000.0
+        up = driveput.Upload(self.port, body, a[1], gap=gap)
+        self.port.share(True)
+        self.upload = up
+        up.start()
+        say('  drive-put %s: %d bytes in %d blocks, %d ms apart, in the background'
+            % (a[1], len(body), up.blocks, int(gap * 1000)))
+
+    def drive_put_wait(self, a):
+        """drive-put-wait S [completed|cut|error|any]: wait up to S seconds for the drive-put
+        to end and report its outcome; fail unless it is the one named (default completed).
+        Still running after S: cut short (stopped before its next block); that fails unless
+        cut or any was named."""
+        import driveput
+        if not 1 <= len(a) <= 2:
+            raise ValueError('drive-put-wait S [completed|cut|error|any]')
+        want = a[1].lower() if len(a) > 1 else 'completed'
+        if want not in driveput.OUTCOMES + ('any',):
+            raise ValueError('drive-put-wait: the outcome is completed, cut, error or any')
+        up = self.upload
+        if up is None:
+            raise ValueError('drive-put-wait: no drive-put is running')
+        up.join(float(a[0]))
+        if up.is_alive():
+            up.stopping.set()
+            up.join(max(up.timeout, 3.0) + 1)
+            if up.is_alive() or not up.outcome:
+                up.outcome, up.why = 'cut', up.why or 'still running after %s s' % a[0]
+        self.upload = None
+        self.port.share(False)
+        say('  ' + up.line())
+        if want != 'any' and up.outcome != want:
+            raise AssertionError('drive-put ended %s, not %s (%s)' % (up.outcome, want, up.why or 'no reason'))
+
     def key_steps(self, text):
         play_sequence(self.keys, key_sequence(text))
 
@@ -515,6 +635,10 @@ class Session:
             except OSError as e:         # a MIDI driver error or a hung call: the same, and the port goes
                 say('  try: no answer: %s (MIDI driver error: %s)' % (shlex.join(a), e))
                 self.port_lost(e)
+        elif op == 'drive-put':
+            self.drive_put(a)
+        elif op == 'drive-put-wait':
+            self.drive_put_wait(a)
         elif op == 'hold':
             self.keys.press(a[0], num(a[1]) if len(a) > 1 else None)
         elif op == 'release':
