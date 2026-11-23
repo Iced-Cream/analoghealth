@@ -21,6 +21,8 @@ list of analogrun steps (see analogrun.py) or audio steps:
     flash = builds/X.syx          # flash this OS first (optional)
     elkflash = C:/path/to/elkflash             # the elkflash checkout
     emulator-run = runs/x-emu-...  # hardware flash: a passing emulator run of this plan
+    flash-os = URB1                # the OS version the unit must report after the flash (optional:
+                                   # else X.syx.json's version, or OSn.nn in a stock file's name)
     include = smoke.txt           # another plan's settings and steps; this file's settings win
     audio-tools = C:/path/to/usb-audio         # asio_tone.py, asio_rec.py, audiocheck.py
     audio-python = py -3.14
@@ -206,6 +208,34 @@ def sha256(path):
     return h.hexdigest()
 
 
+def expected_os(image):
+    """The OS version `image` should report after a flash: the `version` an elekloader build
+    writes beside it (X.syx.json), else the OSn.nn in a stock file's name; None when unknown."""
+    try:
+        with open(image + '.json', encoding='utf-8') as fh:
+            v = json.load(fh).get('version')
+        if v:
+            return str(v)
+    except (OSError, ValueError, AttributeError):
+        pass
+    m = re.search(r'OS[ _-]?(\d+\.\d+)', os.path.basename(image), re.I)
+    return m.group(1) if m else None
+
+
+def check_flash_os(last, want):
+    """elkflash's last line (`back after N s: NAME, OS X`) against the version the flash should
+    leave: a flash whose device comes back on another OS failed (the new OS did not boot, or an
+    emulator refused it and kept the old one). -> the line, with what was checked."""
+    m = re.search(r', OS (\S+)\s*$', last)
+    got = m.group(1) if m else None
+    if not want:
+        return last + ' (OS version not checked: no flash-os, X.syx.json or OSn.nn in the name)'
+    if got != want:
+        raise RuntimeError('flash came back on OS %s, not %s: the flashed OS is not running (%s)'
+                           % (got or '(none reported)', want, last))
+    return last + ' (OS %s as expected)' % want
+
+
 class Plan:
     def __init__(self, path, port=None, quiet=False, din=None, din_probe=None):
         self.path = os.path.abspath(path)
@@ -273,7 +303,7 @@ class Plan:
         rc, last = self.call(cmd, cwd=g('elkflash'), timeout=900)
         if rc:
             raise RuntimeError('flash failed: ' + last)
-        return digest, last
+        return digest, check_flash_os(last, g('flash-os') or expected_os(image))
 
     def emulator_gate(self, digest):
         run = self.settings.get('emulator-run')
