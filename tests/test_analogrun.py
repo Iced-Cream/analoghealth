@@ -859,6 +859,79 @@ class DriverErrorTest(unittest.TestCase):
         self.assertNotIn('closing the key session', log)
 
 
+class ReopenTest(unittest.TestCase):
+    """reopen: after a restart the old port's handles fail; the port is opened again by name."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.abandoned, self.opens = [], []
+        test = self
+
+        class Stale(FakeUnit):
+            opened_as = {'name': 'Analog Four', 'short': False, 'realtime': False}
+
+            def send(self, data):
+                raise OSError('midiOutLongMsg failed: 64')
+
+            def abandon(self, reason='given up'):
+                test.abandoned.append(reason)
+
+        self.old = Stale()
+        self.s = analogrun.Session(self.old, self.tmp.name)
+        self.fresh = FakeUnit()
+        self.fresh.opened_as = Stale.opened_as
+        self.fresh.abandon = lambda reason='': test.abandoned.append(reason)
+        self.away = 2                                   # the unit's port is missing this many opens
+
+        def opener(name, short=False, realtime=False):
+            self.opens.append((name, short, realtime))
+            if self.away:
+                self.away -= 1
+                raise OSError('expected one Analog Four MIDI port pair (ports: none)')
+            return self.fresh
+        saved = analogrun.open_port
+        analogrun.open_port = opener
+        self.addCleanup(setattr, analogrun, 'open_port', saved)
+        saved_sleep = analogrun.time.sleep
+        analogrun.time.sleep = lambda s: None
+        self.addCleanup(setattr, analogrun.time, 'sleep', saved_sleep)
+
+    def test_a_plain_ping_on_the_stale_port_fails(self):
+        with self.assertRaisesRegex(OSError, 'failed: 64'):
+            self.s.step('ping')
+
+    def test_reopen_opens_the_port_again_and_pings(self):
+        self.s._keys = object()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run('reopen 10; ping')
+        self.assertEqual(self.abandoned, ['reopen: the unit restarted'])
+        self.assertEqual(self.opens, [('Analog Four', False, False)] * 3)
+        self.assertIs(self.s.port.port, self.fresh)
+        self.assertIsNone(self.s._keys)
+        self.assertIn("reopen: port opened 1 time(s); ping: product 0x10 'Analog Rytm MKII'", out.getvalue())
+
+    def test_reopen_gives_up_after_seconds(self):
+        self.away = 10 ** 6
+        with self.assertRaisesRegex(TimeoutError, 'reopen: no answer within 0.01 s'):
+            self.s.step('reopen 0.01')
+
+    def test_a_port_without_opened_as_is_kept(self):
+        unit = FakeUnit()                               # the emulator's TCP port
+        s = analogrun.Session(unit, self.tmp.name)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            s.step('reopen')
+        self.assertIs(s.port.port, unit)
+        self.assertEqual(self.opens, [])
+        self.assertIn('port opened 0 time(s)', out.getvalue())
+
+    def test_reopen_words(self):
+        with self.assertRaisesRegex(ValueError, r'reopen \[SECONDS\]'):
+            self.s.step('reopen 1 2')
+
+
 class PlanTest(unittest.TestCase):
     """analogrun run PLAN against the fake unit: one verdict, a run folder."""
 

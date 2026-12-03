@@ -99,6 +99,8 @@ class Port:
 
     def __init__(self, name=None, nbuf=16, size=65536, short=False, realtime=False):
         i, o = find(name)
+        # how it was opened, so analogrun's `reopen` can open the unit's port again after a restart
+        self.opened_as = {'name': name, 'short': short, 'realtime': realtime}
         self.hin, self.hout = wintypes.HANDLE(), wintypes.HANDLE()
         # short=True: winmm hands short messages (MIM_DATA) only to a callback, so the input
         # is opened with one that keeps them for take_short(). SysEx still arrives in the

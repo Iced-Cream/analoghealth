@@ -443,6 +443,48 @@ class Session:
             abandon(self.port_gone)
         say('  the USB MIDI port is given up (%s): later steps send nothing to it' % self.port_gone)
 
+    def reopen(self, seconds=30.0):
+        """`reopen [SECONDS]`: after a restart the unit leaves USB and comes back, and Windows'
+        handles to its old port then fail (hardware A4 2026-12-03, run r-f4be47: "midiOutLongMsg
+        failed: 64" on the ping after a LOAD PROJECT MODS YES restart). The old port is given up,
+        the unit's port opened again by the name it was opened with (retried while it is away),
+        and pinged until it answers, up to SECONDS. A port without opened_as (the emulator's TCP
+        port, which a restart does not break) is kept: there only the ping loop runs."""
+        self.end_upload()
+        old = self.port.port
+        how = getattr(old, 'opened_as', None)
+        end = time.monotonic() + seconds
+        cur, opens, last = old, 0, None
+        if how is not None:
+            abandon = getattr(old, 'abandon', None)
+            if abandon is not None:
+                abandon('reopen: the unit restarted')
+            cur = None
+        while True:
+            try:
+                if cur is None:
+                    cur = open_port(how['name'], short=how['short'], realtime=how['realtime'])
+                    opens += 1
+                    self.port.port = cur
+                pid, name = self.rpc.ping()
+                break
+            except TimeoutError as e:        # the port is there, the unit not answering yet
+                last = e
+            except OSError as e:             # away, or a handle that failed: open it again
+                last = e
+                if how is not None and cur is not None:
+                    cur.abandon('reopen: %s' % e)
+                    cur = None
+            if time.monotonic() >= end:
+                raise TimeoutError('reopen: no answer within %g s (%s: %s)'
+                                   % (seconds, type(last).__name__, last))
+            time.sleep(0.25)
+        self._keys = None                    # the unit's key session ended with the restart
+        self._device = None
+        self.port_gone = None
+        say('  reopen: port opened %d time(s); ping: product 0x%02X %r, OS %s'
+            % (opens, pid, name, self.rpc.version()))
+
     def path(self, name):
         return name if os.path.isabs(name) else os.path.join(self.out, name)
 
@@ -865,6 +907,10 @@ class Session:
             if want == 'none' and got:
                 raise AssertionError('%d SysEx message(s) came back (saved in %s)'
                                      % (len(got), os.path.basename(a[0])))
+        elif op == 'reopen':
+            if len(a) > 1:
+                raise ValueError('reopen [SECONDS]')
+            self.reopen(float(a[0]) if a else 30.0)
         elif op == 'ping':
             pid, name = self.rpc.ping()
             say('  ping: product 0x%02X %r, OS %s' % (pid, name, self.rpc.version()))
