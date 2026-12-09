@@ -19,10 +19,12 @@ import midiwatch
 
 class FakeDLL:
     """winmm stand-in: every function returns 0 unless `hang` names it, which then
-    blocks until `release` is set."""
+    blocks until `release` is set, or `results[name]` holds codes to answer first (one per
+    call). midiOutLongMsg marks the header done, as a finished send does."""
 
     def __init__(self):
         self.hang, self.calls, self.release = set(), [], threading.Event()
+        self.results = {}
 
     def __getattr__(self, name):
         if name.startswith('__'):
@@ -32,6 +34,11 @@ class FakeDLL:
             self.calls.append(name)
             if name in self.hang:
                 self.release.wait()
+            codes = self.results.get(name)
+            if codes:
+                return codes.pop(0)
+            if name == 'midiOutLongMsg':
+                args[1]._obj.dwFlags |= 0x1     # MHDR_DONE
             return 0
         object.__setattr__(self, name, fn)
         return fn
@@ -113,6 +120,61 @@ class WinmidiTest(unittest.TestCase):
             p.send(b'\xf0\x7e\x7f\x06\x01\xf7')
         p.close()
         self.assertNotIn('midiOutClose', self.fake.calls)
+
+    def sends(self):
+        return [c for c in self.fake.calls if c.startswith('midiOut') and 'Header' in c
+                or c == 'midiOutLongMsg']
+
+    def test_send_prepares_sends_and_unprepares(self):
+        self.opened().send(b'\xf0\x7e\x7f\x06\x01\xf7')
+        self.assertEqual(self.sends(), ['midiOutPrepareHeader', 'midiOutLongMsg',
+                                        'midiOutUnprepareHeader'])
+
+    def test_unprepared_header_is_tried_again(self):
+        # A4 run r-b192e8 (2026-12-09): midiOutLongMsg failed: 64 mid-run
+        p = self.opened()
+        self.fake.results['midiOutLongMsg'] = [self.winmidi.MIDIERR_UNPREPARED]
+        with mock.patch('sys.stderr') as err:
+            p.send(b'\xf0\x7e\x7f\x06\x01\xf7')
+        self.assertEqual(self.fake.calls.count('midiOutLongMsg'), 2)
+        self.assertEqual(self.fake.calls.count('midiOutUnprepareHeader'), 2)
+        logged = ''.join(c.args[0] for c in err.write.call_args_list)
+        self.assertIn('midiOutLongMsg 64', logged)
+        self.assertIn('sent on try 2', logged)
+
+    def test_failed_prepare_sends_nothing_and_is_tried_again(self):
+        p = self.opened()
+        self.fake.results['midiOutPrepareHeader'] = [7]          # MMSYSERR_NOMEM
+        with mock.patch('sys.stderr'):
+            p.send(b'\xf0\x7e\x7f\x06\x01\xf7')
+        self.assertEqual(self.sends(), ['midiOutPrepareHeader', 'midiOutPrepareHeader',
+                                        'midiOutLongMsg', 'midiOutUnprepareHeader'])
+
+    def test_send_that_keeps_failing_raises_with_every_code(self):
+        p = self.opened()
+        self.fake.results['midiOutLongMsg'] = [64] * self.winmidi.SEND_TRIES
+        with mock.patch('sys.stderr'), mock.patch.object(self.winmidi, 'SEND_PAUSES', (0, 0, 0)):
+            with self.assertRaises(OSError) as e:
+                p.send(b'\xf0\x7e\x7f\x06\x01\xf7')
+        self.assertEqual(self.fake.calls.count('midiOutLongMsg'), self.winmidi.SEND_TRIES)
+        self.assertTrue(str(e.exception).startswith('midiOutLongMsg failed: 64 ('))
+
+    def test_driver_error_is_not_tried_again(self):
+        # "midiOutLongMsg failed: 1" after a unit stopped (T290): analogrun gives the port up
+        p = self.opened()
+        self.fake.results['midiOutLongMsg'] = [1]
+        with mock.patch('sys.stderr'), self.assertRaises(OSError) as e:
+            p.send(b'\xf0\x7e\x7f\x06\x01\xf7')
+        self.assertEqual(self.fake.calls.count('midiOutLongMsg'), 1)
+        self.assertTrue(str(e.exception).startswith('midiOutLongMsg failed: 1 ('))
+
+    def test_port_gone_at_prepare_is_not_tried_again(self):
+        p = self.opened()
+        self.fake.results['midiOutPrepareHeader'] = [self.winmidi.MMSYSERR_INVALHANDLE]
+        with mock.patch('sys.stderr'), self.assertRaises(OSError) as e:
+            p.send(b'\xf0\x7e\x7f\x06\x01\xf7')
+        self.assertNotIn('midiOutLongMsg', self.fake.calls)
+        self.assertTrue(str(e.exception).startswith('midiOutPrepareHeader failed: 5'))
 
     def test_abandon_then_close_calls_nothing(self):
         p = self.opened()

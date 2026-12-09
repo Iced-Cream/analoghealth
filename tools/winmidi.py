@@ -8,6 +8,7 @@ ANALOGRUN_WINMM_TIMEOUT seconds (default 10; opening a port gets twice that)
 raises midiwatch.Stuck instead of hanging the run."""
 import collections
 import ctypes
+import sys
 import time
 from ctypes import wintypes
 
@@ -22,12 +23,25 @@ def _w(name, *args, timeout=None):
     """winmm.<name>(*args) under the watchdog."""
     return midiwatch.WATCHDOG.call(name, getattr(winmm, name), *args, timeout=timeout)
 MHDR_DONE = 0x1
+MMSYSERR_INVALHANDLE = 5
+MIDIERR_UNPREPARED = 64     # MIDIERR_BASE + 0: the header was not prepared
+MIDIERR_STILLPLAYING = 65
+MIDIERR_NOTREADY = 67
+RETRY_SEND = (MIDIERR_UNPREPARED, MIDIERR_NOTREADY)   # midiOutLongMsg results worth a second try
+SEND_TRIES = 4
+SEND_PAUSES = (0.02, 0.1, 0.3)  # seconds before tries 2, 3, 4
 CALLBACK_NULL = 0
 CALLBACK_FUNCTION = 0x30000
 MIM_DATA = 0x3C3
 # void CALLBACK MidiInProc(HMIDIIN, UINT wMsg, DWORD_PTR instance, DWORD_PTR p1, DWORD_PTR p2)
 MIDIINPROC = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.UINT, ctypes.c_size_t,
                                 ctypes.c_size_t, ctypes.c_size_t)
+
+
+def _codes(prep, sent):
+    if prep:
+        return 'midiOutPrepareHeader %d' % prep
+    return 'midiOutLongMsg %d' % sent
 
 
 class MIDIHDR(ctypes.Structure):
@@ -111,6 +125,7 @@ class Port:
         self.shorts = collections.deque(maxlen=20000)
         self._proc = MIDIINPROC(self._on_input) if short else None    # kept alive with the port
         self.bufs = []
+        self._unfinished = []       # sends the driver had not finished with after 5 s
         opening = midiwatch.WATCHDOG.timeout * OPEN_FACTOR
         if short:
             r = _w('midiInOpen', ctypes.byref(self.hin), i, ctypes.cast(self._proc, ctypes.c_void_p),
@@ -153,17 +168,53 @@ class Port:
         return out
 
     def send(self, data):
+        """Send one SysEx message. A header that winmm would not prepare (seen on an A4 MKII,
+        2026-12-09: midiOutLongMsg answered MIDIERR_UNPREPARED, 64, mid-run after hundreds of
+        good sends, because midiOutPrepareHeader's result was never checked) sends nothing, so
+        it is tried again, SEND_TRIES times in all with SEND_PAUSES between; each failed try is
+        logged with both codes."""
+        codes = []
+        for attempt in range(SEND_TRIES):
+            if attempt:
+                time.sleep(SEND_PAUSES[min(attempt, len(SEND_PAUSES)) - 1])
+            prep, sent = self._send_once(data)
+            if prep == 0 and sent == 0:
+                if codes:
+                    sys.stderr.write('winmidi: SysEx sent on try %d after %s\n'
+                                     % (attempt + 1, ', '.join(codes)))
+                return
+            codes.append(_codes(prep, sent))
+            sys.stderr.write('winmidi: SysEx send try %d failed (%s), nothing sent\n'
+                             % (attempt + 1, codes[-1]))
+            if prep == MMSYSERR_INVALHANDLE or (prep == 0 and sent not in RETRY_SEND):
+                break           # an error a second try would not fix (a port that went away)
+        if prep:
+            raise OSError('midiOutPrepareHeader failed: %d (%s)' % (prep, '; '.join(codes)))
+        raise OSError('midiOutLongMsg failed: %d (%s)' % (sent, '; '.join(codes)))
+
+    def _send_once(self, data):
+        """-> (midiOutPrepareHeader's result, midiOutLongMsg's result or None if not called)."""
         mem = ctypes.create_string_buffer(bytes(data), len(data))
-        self._sending = mem         # a hung call may still read it
         h = MIDIHDR(lpData=ctypes.cast(mem, ctypes.c_void_p), dwBufferLength=len(data))
-        _w('midiOutPrepareHeader', self.hout, ctypes.byref(h), ctypes.sizeof(h))
+        self._sending = (h, mem)    # a hung or unfinished send may still use them
+        prep = _w('midiOutPrepareHeader', self.hout, ctypes.byref(h), ctypes.sizeof(h))
+        if prep:
+            return prep, None
         r = _w('midiOutLongMsg', self.hout, ctypes.byref(h), ctypes.sizeof(h))
         if r:
-            raise OSError('midiOutLongMsg failed: %d' % r)
+            if r in RETRY_SEND:     # a fresh header is tried next: let this one go
+                _w('midiOutUnprepareHeader', self.hout, ctypes.byref(h), ctypes.sizeof(h))
+            return prep, r          # others (a stopped unit's 1) call nothing more, as before
         t = time.time()
         while not h.dwFlags & MHDR_DONE and time.time() - t < 5:
             time.sleep(0.001)
-        _w('midiOutUnprepareHeader', self.hout, ctypes.byref(h), ctypes.sizeof(h))
+        u = _w('midiOutUnprepareHeader', self.hout, ctypes.byref(h), ctypes.sizeof(h))
+        if u:
+            # still playing after 5 s: the driver keeps the buffer, so it must stay alive
+            self._unfinished.append((h, mem))
+            sys.stderr.write('winmidi: SysEx of %d bytes not finished after 5 s '
+                             '(midiOutUnprepareHeader %d); buffer kept\n' % (len(data), u))
+        return 0, 0
 
     def send_short(self, *data):
         """A channel message (note, CC): up to three bytes."""
