@@ -51,7 +51,8 @@ polls for up to N plus its own seconds and passes once the screen matches and ho
 while recording references).
 Everything goes to a run folder (log.txt, screenshots, recordings,
 summary.json); the command prints one line per step and the first failure's
-detail. A hardware flash needs `emulator-run`: a passing emulator run of the
+detail. Each expect-screen match is timed (ms from its start, and from the end of
+the step before): in log.txt and in summary.json's `screen_waits`. A hardware flash needs `emulator-run`: a passing emulator run of the
 same plan with the same OS file (sha256), so a build reaches a unit only
 after it has passed in the emulator.
 
@@ -257,6 +258,7 @@ class Plan:
         os.makedirs(self.run_dir, exist_ok=True)
         self.log = open(os.path.join(self.run_dir, 'log.txt'), 'a', encoding='utf-8')
         self.results = []                # (step, 'ok' | 'FAIL' | 'skip' | 'readout', detail)
+        self.screen_waits = []           # each expect-screen match: section, reference, ms waited
         self.claimed = False
 
     def rel(self, p):
@@ -427,6 +429,7 @@ class Plan:
                     self.results.append((name, 'skip', ''))
                     continue
                 self.note('[%s]' % name)
+                seen = len(getattr(session, 'screen_waits', ()))
                 try:
                     for i, line in enumerate(lines):
                         self.note('  ' + line)
@@ -449,6 +452,8 @@ class Plan:
                     traceback.print_exc(file=self.log)
                     self.results.append((name, 'FAIL', '%s: %s' % (type(e).__name__, e)))
                     failed = True
+                for ref, ms, since in getattr(session, 'screen_waits', [])[seen:]:
+                    self.screen_waits.append({'step': name, 'ref': ref, 'ms': ms, 'since_step_before_ms': since})
         finally:
             if session is not None:
                 try:
@@ -482,7 +487,8 @@ class Plan:
         first = next((r for r in self.results if r[1] == 'FAIL'), None)
         summary = {'plan': self.path, 'name': self.name, 'unit': self.unit, 'emulator': self.emulator,
                    'pass': ok, 'seconds': round(time.monotonic() - t0, 1), 'flash_sha256': digest,
-                   'steps': [{'step': n, 'result': r, 'detail': d} for n, r, d in self.results]}
+                   'steps': [{'step': n, 'result': r, 'detail': d} for n, r, d in self.results],
+                   'screen_waits': self.screen_waits}
         with open(os.path.join(self.run_dir, 'summary.json'), 'w', encoding='utf-8') as fh:
             json.dump(summary, fh, indent=1)
         if self.claimed:

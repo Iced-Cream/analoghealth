@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -981,6 +982,11 @@ class PlanTest(unittest.TestCase):
         rc, out = self.run_plan(head + '[boot]\nexpect-screen home\n[midi]\ncc 10 74 64\n')
         self.assertEqual((rc, out.count('\n')), (0, 1), out)      # quiet: one line on success
         self.assertIn('home check on the emulator: PASS (2 steps', out)
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        (w,) = json.loads((run / 'summary.json').read_text())['screen_waits']
+        self.assertEqual((w['step'], w['ref']), ('boot', 'home.bin'))
+        self.assertTrue(0 <= w['ms'] < 1000 and w['since_step_before_ms'] is None, w)  # the plan's first step
+        self.assertIn('matched home.bin after %d ms' % w['ms'], (run / 'log.txt').read_text())
         self.unit.pixels = bytes(len(self.unit.pixels))
         rc, out = self.run_plan(head + '[boot]\nexpect-screen home\n[midi]\ncc 10 74 64\n')
         self.assertEqual(rc, 1)
@@ -1194,6 +1200,34 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(d)), ['r-diff.png', 'r-got.png', 'r.bin'])
         with self.assertRaisesRegex(ValueError, 'rows=A-B'):
             s.step('expect-screen r rows=9-2')
+
+    def test_expect_screen_logs_its_wait(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, 'r.bin'), 'wb') as fh:
+            fh.write(bytes(128 * 8))
+        lit = bytes([1]) + bytes(128 * 8 - 1)
+        calls = []
+
+        class Rpc:
+            def screenshot(self):
+                calls.append(1)                        # the reference shows from the 4th shot on
+                return analogrun.elkrpc.Screen(128, 64, lit if len(calls) < 4 else bytes(128 * 8))
+        s = analogrun.Session.__new__(analogrun.Session)
+        s.out, s.refs, s.record_refs, s.rpc = d, d, False, Rpc()
+        out = io.StringIO()
+        with unittest.mock.patch.object(analogrun, 'OUT', out):
+            s.step('wait 0.1')
+            s.step('expect-screen r 5')
+        (ref, ms, since), = s.screen_waits
+        self.assertEqual(ref, 'r.bin')
+        self.assertTrue(500 <= ms < 2000, ms)          # three misses, about 0.2 s apart
+        self.assertGreaterEqual(since, ms)
+        self.assertRegex(out.getvalue(), r'matched r\.bin after %d ms \(%d ms after the step before ended\)'
+                         % (ms, since))
+        calls.clear()
+        with self.assertRaises(AssertionError):        # a miss is not timed
+            s.step('expect-screen r 0')
+        self.assertEqual(len(s.screen_waits), 1)
 
     def test_expect_screen_cols_option(self):
         w = 128

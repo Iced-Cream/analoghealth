@@ -63,6 +63,8 @@ Steps (one per line or separated by ';'; '#' starts a comment):
                           cols=A-B columns A..B only (a dialog whose box width follows
                           a name, say);
                           settle: a match must still hold 0.4 s later;
+                          a match logs how long it waited, in ms, from the step's start
+                          and from the end of the step before (a save's YES tap, say);
                           else-tap=KEY [tries=N]: on a mismatch tap KEY and check again,
                           N times at most (default 1, up to 4), before failing
     cc CH NUM VAL [din]   MIDI channel 1-16; din: into the unit's DIN MIDI input (--din),
@@ -392,6 +394,8 @@ class Session:
         self._device = None
         self.port_gone = None            # why the port was given up after a tap-noreply (port_lost)
         self.upload = None               # the drive-put running in the background (driveput.Upload)
+        self.step_end = None             # when the last step ended (time.monotonic)
+        self.screen_waits = []           # each expect-screen match: (ref, ms waited, ms since the step before)
 
     def device(self):
         """This unit's SysEx device byte (from RPC Ping on its USB port, once)."""
@@ -650,6 +654,12 @@ class Session:
         say('  tap-noreply %s: the unit answered (the tap completed)' % key)
 
     def step(self, line):
+        try:
+            self._step(line)
+        finally:
+            self.step_end = time.monotonic()    # expect-screen times its wait from here too
+
+    def _step(self, line):
         words = shlex.split(line, comments=True)
         if not words:
             return
@@ -763,6 +773,11 @@ class Session:
             span, cspan = limits.get('rows'), limits.get('cols')
             ref = a[0] if a[0].endswith('.bin') else a[0] + '.bin'
             refpath = os.path.join(self.refs, ref) if self.refs and not os.path.isabs(ref) else self.path(ref)
+            # Wait time: from this step's start (and from the end of the step before, such as
+            # the YES tap that starts a save) to the request of the first screenshot that
+            # matched; screens are polled about every 0.2 s plus one screenshot's round trip.
+            t0, before = time.monotonic(), getattr(self, 'step_end', None)
+            asked = [t0]
             got = self.rpc.screenshot()
             if self.record_refs:
                 os.makedirs(os.path.dirname(refpath) or '.', exist_ok=True)
@@ -780,15 +795,24 @@ class Session:
                 return g.pixels == want if span is None and cspan is None else not screen_diff(
                     g.pixels, want, g.w, g.h, span, cspan)[0]
 
+            def shoot():
+                asked[0] = time.monotonic()
+                return self.rpc.screenshot()
+
+            matched = [None]                 # request time of the first shot of the match that held
+
             def poll(got, end):
                 while True:
                     while not same(got) and time.monotonic() < end:
                         time.sleep(0.2)
-                        got = self.rpc.screenshot()
-                    if not settle or not same(got):
+                        got = shoot()
+                    if not same(got):
+                        return got
+                    matched[0] = asked[0]
+                    if not settle:
                         return got
                     time.sleep(0.4)
-                    got = self.rpc.screenshot()
+                    got = shoot()
                     if same(got) or time.monotonic() >= end:
                         return got
             got = poll(got, time.monotonic() + wait_s)
@@ -798,7 +822,7 @@ class Session:
                 say('  not %s yet: tap %s (%d of %d)' % (ref, else_tap[0], k + 1, tries))
                 self.keys.tap(else_tap[0], None)
                 time.sleep(0.8)
-                got = poll(self.rpc.screenshot(), time.monotonic() + wait_s)
+                got = poll(shoot(), time.monotonic() + wait_s)
             if not same(got):
                 diff, text = screen_diff(got.pixels, want, got.w, got.h, span, cspan)
                 stem = self.path(os.path.splitext(os.path.basename(ref))[0])
@@ -808,6 +832,11 @@ class Session:
                     fh.write(diff_png(got.w, got.h, diff))
                 raise AssertionError('screen differs from %s: %s (saved %s-got.png, -diff.png)'
                                      % (ref, text, os.path.basename(stem)))
+            ms = round((matched[0] - t0) * 1000)
+            since = round((matched[0] - before) * 1000) if before is not None else None
+            self.__dict__.setdefault('screen_waits', []).append((ref, ms, since))
+            say('  matched %s after %d ms%s' % (ref, ms, '' if since is None else
+                                                ' (%d ms after the step before ended)' % since))
         elif op in ('cc', 'nrpn', 'note', 'bend', 'at', 'pc'):
             tap, n = self.short_leg(a)
             want = {'cc': (3,), 'nrpn': (4,), 'note': (3, 4), 'bend': (2,), 'at': (2, 3), 'pc': (2,)}[op]
