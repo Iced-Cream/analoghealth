@@ -160,6 +160,45 @@ class Keys(unittest.TestCase):
         self.assertEqual(self.group('FUNC'), 0)
         self.assertEqual(keys.status(0)['state'], 'expired')
 
+    def test_actions_renew_the_hold_lease(self):
+        # FREEZE TRACK on the A4 unit (T610/T611): turns under one FUNC hold spread over more
+        # than the lease. Each accepted or finished action renews the held keys' leases.
+        keys = usb.RemoteKeys(self.diag)
+        keys.press('FUNC')                                # 2000 ms lease
+        for _ in range(8):                                # 8 x 400 ms = 3.2 s under the hold
+            self.lib.host_advance(400)
+            keys.turn('E', -1)
+            self.assertEqual(self.group('FUNC'), self.lib.host_key_mask(self.K['FUNC']))
+        self.assertEqual(self.lib.host_turned(4), -8)
+        keys.release('FUNC')
+        self.assertEqual(self.group('FUNC'), 0)
+        keys.cancel()
+
+    def test_hold_still_expires_after_the_host_goes_quiet(self):
+        keys = usb.RemoteKeys(self.diag)
+        keys.press('FUNC')
+        keys.turn('E', -1)
+        self.lib.host_advance(1900)
+        self.assertEqual(self.group('FUNC'), self.lib.host_key_mask(self.K['FUNC']))
+        self.lib.host_advance(200)                        # 2.1 s after the last action
+        self.assertEqual(self.group('FUNC'), 0)
+        report = keys.status(0)
+        self.assertEqual((report['state'], report['reason']), ('expired', 'ok'))
+
+    def test_expiry_while_the_queue_refuses_says_busy(self):
+        keys = usb.RemoteKeys(self.diag)
+        self.lib.host_busy(1)
+        keys.operation += 1
+        keys._report(self.diag.call(usb.req_action, keys.session, keys.operation,
+                                    usb.TURN, 2, (1 << 8) | 1), keys.operation)
+        for _ in range(42):                               # 2.1 s of UI ticks, all refused
+            self.lib.host_advance(50)
+        self.assertEqual(self.lib.host_turned(1), 0)
+        report = keys.status()
+        self.assertEqual((report['state'], report['reason']), ('expired', 'busy'))
+        with self.assertRaisesRegex(RuntimeError, 'key action expired: busy'):
+            keys._wait(report)
+
     def test_several_held_keys(self):
         names = [n for n in MAPS[self.PRODUCT] if n not in ('FUNC', 'YES')][:4]
         with usb.RemoteKeys(self.diag) as keys:

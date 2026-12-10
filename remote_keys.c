@@ -67,6 +67,21 @@ static unsigned char masks[CORE_KEYS_GROUPS];
 static struct hold { unsigned key, start, ticks; } holds[RK_MAX_HELD];
 static unsigned held, tap_start;
 static unsigned started, tapping, cleanup, closed, turns_left;
+/* Set when the current action was refused BUSY by the UI queue gate, so an expiry
+ * can say whether the queue (reason BUSY) or a lease (reason OK) ran out. */
+static unsigned refused;
+
+/* A held key's lease counts from the session's latest activity (an action
+ * accepted or finished), not from the press: a sequence of actions under a
+ * hold lasts as long as the host keeps sending them, however slowly the UI
+ * tick serves them, and every key is still let go MAX_HOLD_MS after the host
+ * goes quiet. */
+static void renew(unsigned now)
+{
+    unsigned i;
+    for (i = 0; i < held; ++i)
+        holds[i].start = now;
+}
 
 static unsigned get32(const unsigned char *p)
 {
@@ -343,6 +358,8 @@ int rk_receive(const unsigned char *packed, unsigned length, unsigned char *repl
             state = RK_ACCEPTED; reason = RK_OK; tapping = 0;
             turns_left = a == RK_TURN ? ms & 0xff : 0;
             started = rk_now();
+            refused = 0;
+            renew(started);
         }
     }
     if (reply[3] == RK_OK) result = report(reply);
@@ -363,6 +380,8 @@ void rk_tick(void *ctrl)
     if ((state == RK_ACCEPTED && !tapping && action != RK_PAD &&
          now - started >= MAX_HOLD_MS * TICKS_PER_MS))
         cleanup = RK_EXPIRED;
+    if (cleanup == RK_EXPIRED && refused)
+        reason = RK_BUSY;
     /* Turned off: let go of what the session holds or is about to do. */
     if (rk_off && !cleanup && (owned() || state == RK_ACCEPTED))
         cleanup = RK_CANCELLED;
@@ -403,15 +422,18 @@ void rk_tick(void *ctrl)
         }
         if (group == CORE_KEYS_GROUPS) {
             held = tapping = 0;
-            state = cleanup; cleanup = 0; closed = 1; reason = RK_OK;
+            if (state != RK_ACCEPTED || !refused) reason = RK_OK;
+            state = cleanup; cleanup = 0; closed = 1;
         }
     } else if (state == RK_ACCEPTED) {
         if (action == RK_TURN) {
             /* One turn message a UI tick, so a burst arrives as the panel's do. */
             result = core_encoder_turn(key - 1, (signed char)(duration >> 8));
             if (result == CORE_KEYS_OK) {
-                if (!--turns_left) state = RK_COMPLETED;
-            } else if (result != CORE_KEYS_BUSY) {
+                if (!--turns_left) { state = RK_COMPLETED; renew(now); }
+            } else if (result == CORE_KEYS_BUSY) {
+                refused = 1;
+            } else {
                 state = RK_FAILED;
                 reason = RK_INVALID;
             }
@@ -442,14 +464,19 @@ void rk_tick(void *ctrl)
                     holds[held++].ticks = duration * TICKS_PER_MS;
                 }
                 state = RK_COMPLETED;
+                renew(now);
             } else if (action == RK_RELEASE) {
                 let_go(key);
                 state = RK_COMPLETED;
+                renew(now);
             } else if (!tapping) {
                 tapping = 1; tap_start = now;
             } else {
                 tapping = 0; state = RK_COMPLETED;
+                renew(now);
             }
+        } else if (result == CORE_KEYS_BUSY) {
+            refused = 1;
         } else if (result != CORE_KEYS_BUSY) {
             state = RK_FAILED;
             reason = result == CORE_KEYS_OVERLAP ? RK_OVERLAP : RK_INVALID;
