@@ -55,7 +55,8 @@ KEY_STATES = ('none', 'accepted', 'completed', 'cancelled', 'expired', 'failed')
 PEEK_MAX = 1024
 REVISION = 5                  # digihealth's key revision 2, 128-bit key maps, encoder turns,
                               # several held keys (5; 4 holds one at a time)
-MAX_HELD = {4: 1, 5: 4}       # keys held at once, by key revision
+MAX_HELD = {3: 1, 4: 1, 5: 4}  # keys held at once, by key revision (3: rytmhealth 1.0, keys only:
+                               # no encoder turns, capabilities without the encoder count)
 # PEEK reads DDR (cached view) and the 64 KB SRAM, and never the peripheral
 # space (a read there can clear a status bit).
 PEEK_RANGES = ((0x40000000, 0x48000000), (0x80000000, 0x80010000))
@@ -247,19 +248,22 @@ class RemoteKeys:
     def __init__(self, diag):
         self.diag = diag
         payload = diag.call(req_caps)
-        if len(payload) != 28:
+        if len(payload) not in (27, 28):
             raise ValueError('invalid key capabilities (an analoghealth older than key '
-                             'revision %d?)' % REVISION)
+                             'revision 3?)')
         revision, product, major, minor, keys, default, tap, hold, encoders = decode_caps(payload)
+        # Revision 3 (rytmhealth 1.0) has no encoder count and no turns: 27 bytes, keys only.
+        want = (27, 0) if revision == 3 else (28, len(ENCODERS.get(product, ())))
         if (revision not in MAX_HELD or product not in PRODUCTS
                 or (major, minor) != PRODUCTS[product][1]
                 or keys != SUPPORTED.get(product) or not 1 <= default <= tap <= 250
-                or not 1 <= hold <= 2000 or encoders != len(ENCODERS[product])):
+                or not 1 <= hold <= 2000 or (len(payload), encoders) != want):
             raise ValueError('unsupported key helper, device, OS or limits')
         self.default_tap, self.max_tap, self.max_hold = default, tap, hold
         self.revision, self.max_held = revision, MAX_HELD[revision]
         self.product, self.supported = product, keys
-        self.keyids, self.encoders = KEYSETS[product], ENCODERS[product]
+        self.keyids = KEYSETS[product]
+        self.encoders = {} if revision == 3 else ENCODERS[product]
         self.session = secrets.randbits(32) or 1
         self.operation = 0
         self._report(diag.call(req_open, self.session, timeout=0.25), 0)
@@ -309,6 +313,9 @@ class RemoteKeys:
 
     def action(self, action, key, duration=0):
         if action == TURN:
+            if self.revision == 3:
+                raise ValueError('this firmware has no encoder turns (key revision 3, '
+                                 'rytmhealth 1.0): keys only')
             ticks, step = duration & 0xFF, (duration >> 8) - (duration >> 7 & 0x100)
             if (key not in self.encoders or not 1 <= ticks <= MAX_TURNS or not step
                     or abs(step) > MAX_STEP):
