@@ -92,6 +92,14 @@ Steps (one per line or separated by ';'; '#' starts a comment):
     drive-put-wait S [completed|cut|error|any]  wait up to S seconds for it to end and fail
                           unless it ended so (default completed); still running after S:
                           stopped before its next block (cut). The steps' end stops one too.
+    telos-read-loop NAME [every=MS]  TELOS READ (0x0B, Drive Loader protocol 2) of the loader's
+                          file NAME (.build .status .store .units active, or a listed .elemod),
+                          whole, again and again, MS ms apart (default 200), in the background
+                          over this port while the next steps run (telosread.py); reads only
+    telos-read-loop-stop [min=N] [max-gap=S]  stop it and report its whole reads, BUSY answers,
+                          reads the file changed under, errors and the longest gap between
+                          reads; fail on any READ error, on fewer than N whole reads (default
+                          1), and on a gap over S seconds. The steps' end stops one too.
     send FILE.syx [din]   send the SysEx messages in a file (e.g. a saved dump); din: into
                           the unit's DIN MIDI input (--din), the write policy still asked
                           over USB
@@ -394,6 +402,7 @@ class Session:
         self._device = None
         self.port_gone = None            # why the port was given up after a tap-noreply (port_lost)
         self.upload = None               # the drive-put running in the background (driveput.Upload)
+        self.readloop = None             # the telos-read-loop running in the background (telosread.Loop)
         self.step_end = None             # when the last step ended (time.monotonic)
         self.screen_waits = []           # each expect-screen match: (ref, ms waited, ms since the step before)
 
@@ -415,6 +424,7 @@ class Session:
 
     def close(self):
         self.end_upload()
+        self.end_readloop()
         if self.port_gone:
             return                       # nothing more goes to a port that was given up
         if self._keys is not None:
@@ -432,6 +442,57 @@ class Session:
             up.join(wait)
         self.port.share(False)
         say('  %s (at the end of the steps)' % up.line())
+
+    def end_readloop(self):
+        """A telos-read-loop still running when the steps end (a failed step, or no stop step):
+        stopped and reported, not judged; the port is then the plan's alone again."""
+        lp, self.readloop = self.readloop, None
+        if lp is None:
+            return
+        lp.stop()
+        self.port.share(False)
+        say('  %s (stopped at the end of the steps, not judged)' % lp.line())
+
+    def telos_read_loop(self, a):
+        """telos-read-loop NAME [every=MS]: whole TELOS READs of NAME in the background."""
+        import telosread
+        opts = dict(w.split('=', 1) for w in a if '=' in w)
+        a = [w for w in a if '=' not in w]
+        if len(a) != 1 or set(opts) - {'every'}:
+            raise ValueError('telos-read-loop NAME [every=MS]')
+        if self.readloop is not None:
+            raise ValueError('telos-read-loop: one at a time (telos-read-loop-stop ends the one before)')
+        if self.upload is not None:
+            raise ValueError('telos-read-loop: a drive-put runs; drive-put-wait first')
+        if self.port_gone:
+            raise ValueError('telos-read-loop: the port was given up (%s)' % self.port_gone)
+        every = int(opts.get('every', '200'), 0) / 1000.0
+        if not 0 <= every <= 10:
+            raise ValueError('telos-read-loop every=MS: 0..10000')
+        lp = telosread.Loop(self.port, a[0], every=every)
+        self.port.share(True)
+        self.readloop = lp
+        lp.start()
+        say('  telos-read-loop %s: whole READs %d ms apart, in the background' % (a[0], int(every * 1000)))
+
+    def telos_read_loop_stop(self, a):
+        """telos-read-loop-stop [min=N] [max-gap=S]: stop the loop, report it and judge it."""
+        opts = dict(w.split('=', 1) for w in a if '=' in w)
+        if [w for w in a if '=' not in w] or set(opts) - {'min', 'max-gap'}:
+            raise ValueError('telos-read-loop-stop [min=N] [max-gap=S]')
+        least = int(opts.get('min', '1'), 0)
+        gap = float(opts['max-gap']) if 'max-gap' in opts else None
+        if least < 1:
+            raise ValueError('telos-read-loop-stop min=N: N at least 1')
+        lp, self.readloop = self.readloop, None
+        if lp is None:
+            raise ValueError('telos-read-loop-stop: no telos-read-loop is running')
+        lp.stop()
+        self.port.share(False)
+        say('  ' + lp.line())
+        why = lp.verdict(least, gap)
+        if why:
+            raise AssertionError('telos-read-loop %s: %s' % (lp.name, why))
 
     def port_lost(self, err):
         """After the key that stops the unit, the MIDI driver failed (e.g. Windows'
@@ -691,6 +752,10 @@ class Session:
             self.drive_put(a)
         elif op == 'drive-put-wait':
             self.drive_put_wait(a)
+        elif op == 'telos-read-loop':
+            self.telos_read_loop(a)
+        elif op == 'telos-read-loop-stop':
+            self.telos_read_loop_stop(a)
         elif op == 'hold':
             self.keys.press(a[0], num(a[1]) if len(a) > 1 else None)
         elif op == 'release':
