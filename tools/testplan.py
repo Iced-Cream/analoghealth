@@ -52,7 +52,11 @@ while recording references).
 Everything goes to a run folder (log.txt, screenshots, recordings,
 summary.json); the command prints one line per step and the first failure's
 detail. Each expect-screen match is timed (ms from its start, and from the end of
-the step before): in log.txt and in summary.json's `screen_waits`. A hardware flash needs `emulator-run`: a passing emulator run of the
+the step before): in log.txt and in summary.json's `screen_waits`. A failed run's
+summary.json has `failure`, its failure type (type, flash outcome, whether the failing
+call sent anything, who acts first), when elkbench runs it (ELKBENCH_FAILTYPES names
+elkbench's failtypes.py; a run without it has no `failure`), and `flash_ran` once the
+flasher was started. A hardware flash needs `emulator-run`: a passing emulator run of the
 same plan with the same OS file (sha256), so a build reaches a unit only
 after it has passed in the emulator.
 
@@ -285,6 +289,7 @@ class Plan:
         self.screen_waits = []           # each expect-screen match: section, reference, ms waited
         self.claimed = False
         self.stall = None                # the flash's stall branch: {'flash', 'cycled'}
+        self.flash_ran = False           # the flasher was started (summary.json: flash_ran)
 
     def rel(self, p):
         return p if os.path.isabs(p) else os.path.join(self.here, p)
@@ -327,6 +332,7 @@ class Plan:
         lock = g('lock')
         if lock and not self.emulator:
             cmd = shlex.split(lock, posix=False) + ['run', self.unit, '--'] + cmd
+        self.flash_ran = True            # from here on the flasher may have reached the unit
         rc, last = self.call(cmd, cwd=g('elkflash'), timeout=900)
         if rc == STALL_EXIT and not self.emulator:
             raise FlashStalled(digest, last)
@@ -603,6 +609,35 @@ class Plan:
         self.results.append((name, 'readout', '%d of %d step(s) done%s' % (
             len(lines) - len(errors), len(lines), '; ' + '; '.join(errors) if errors else '')))
 
+    def failure_type(self, first):
+        """A failed run's failure type (elkbench's failtypes, found by ELKBENCH_FAILTYPES) as a dict, or
+        None when there is no failtypes (a run outside elkbench). From log.txt, the first failure and,
+        for a flash, the flasher's log. Never raises: an error becomes {'error': ...}."""
+        path = os.environ.get('ELKBENCH_FAILTYPES')
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('elkbench_failtypes', path)
+            ft = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ft)
+            self.log.flush()
+            with open(os.path.join(self.run_dir, 'log.txt'), encoding='utf-8', errors='replace') as fh:
+                # not the commands it ran: the flasher's command line would make every failure a flash's
+                text = ''.join(l for l in fh if not l.startswith('$ '))
+            if first:
+                text += '\nfirst failure, %s: %s\n' % (first[0], first[2])
+            g = self.settings.get
+            want = (g('flash-os') or expected_os(self.rel(g('flash')))) if g('flash') else None
+            flog = os.path.join(self.run_dir, 'elkflash.log')
+            flash_log = None
+            if os.path.isfile(flog):
+                with open(flog, encoding='utf-8', errors='replace') as fh:
+                    flash_log = fh.read()
+            return ft.classify(text, expected_os=want, flash_log=flash_log).as_dict()
+        except Exception as e:           # noqa: BLE001 - typing must never fail or hide the run's result
+            return {'error': '%s: %s' % (type(e).__name__, e)}
+
     def finish(self, t0, digest):
         ok = all(r[1] != 'FAIL' for r in self.results) and any(r[1] == 'ok' for r in self.results)
         first = next((r for r in self.results if r[1] == 'FAIL'), None)
@@ -612,6 +647,12 @@ class Plan:
                    'screen_waits': self.screen_waits}
         if self.stall:
             summary['stall'] = self.stall
+        if self.flash_ran:
+            summary['flash_ran'] = True
+        if not ok:
+            failure = self.failure_type(first)
+            if failure:
+                summary['failure'] = failure
         with open(os.path.join(self.run_dir, 'summary.json'), 'w', encoding='utf-8') as fh:
             json.dump(summary, fh, indent=1)
         if self.claimed and self.stall and not self.stall['cycled']:
