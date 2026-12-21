@@ -489,6 +489,13 @@ class Plan:
                         self.results.append(('flash', 'FAIL', 'stalled on its restart, new OS written: %s' % e2))
                         return self.finish(t0, digest)
                     self.stall['cycled'] = True
+                    try:                         # as a flash that did not stall: only on the flashed OS
+                        back = check_flash_os(back, self.settings.get('flash-os') or
+                                              expected_os(self.rel(self.settings.get('flash'))))
+                    except RuntimeError as e3:
+                        self.results.append(('flash', 'FAIL', 'stalled on its restart, power cycled by hand: %s'
+                                             % e3))
+                        return self.finish(t0, digest)
                     self.results.append(('flash', 'ok', 'stalled on its restart (new OS written), power cycled '
                                          'by hand, no reflash; ' + back))
                     stall = True
