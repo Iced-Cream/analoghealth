@@ -66,7 +66,14 @@ Steps (one per line or separated by ';'; '#' starts a comment):
                           a match logs how long it waited, in ms, from the step's start
                           and from the end of the step before (a save's YES tap, say);
                           else-tap=KEY [tries=N]: on a mismatch tap KEY and check again,
-                          N times at most (default 1, up to 4), before failing
+                          N times at most (default 1, up to 4), before failing;
+                          load-wait=S (default 60, 0 = off): a screen that still differs
+                          when the time is up but shows the unit busy (the home title
+                          row's spinner, a box with a striped bar such as INITIALIZING
+                          PROJECT or WAIT) is polled up to S s more, unless the reference
+                          shows it too; the log says how long a check waited for a load.
+                          A screenshot the unit does not answer is no picture yet until
+                          the time is up
     cc CH NUM VAL [din]   MIDI channel 1-16; din: into the unit's DIN MIDI input (--din),
                           not USB (the same for nrpn, note, bend and at)
     nrpn CH MSB LSB VAL [din]  VAL 0-16383 (CC 99, 98, 6, 38)
@@ -328,6 +335,8 @@ class Tap:
 
 
 OUT = None                       # --quiet points this at a log (None: stdout)
+LOAD_WAIT_S = 60                 # expect-screen's default load-wait=S (screen_busy)
+LOAD_GRACE_S = 2.0               # its time to finish drawing after the last busy picture, at least
 
 
 def say(*args, **kw):
@@ -356,6 +365,69 @@ def screen_diff(got, want, w=128, h=64, rows=None, cols=None):
                                else '#' if g[y][x] else '.' for x in range(x0, x1 + 1)))
         text += '\n    ' + '\n    '.join(art)
     return diff, text
+
+
+def _home_title(g):
+    """The home view's title row (rows 0-8 lit from column 0 to 69, the kit name in dark
+    text, column 70 a dark divider before the BPM box), on the Rytm MKII and the A4 MKII."""
+    return (len(g) >= 9 and len(g[0]) > 70 and all(g[y][x] for y in (0, 1, 7, 8) for x in range(70))
+            and not any(g[y][70] for y in range(9)))
+
+
+def _spinner(g):
+    """The busy spinner in the home title row: dark pixels in columns 63-68, rows 2-6, with
+    the title's lit background on both sides (columns 61-62 and 69), so kit-name text running
+    into the spot does not count."""
+    if not _home_title(g):
+        return False
+    rows = range(2, 7)
+    return (any(not g[y][x] for y in rows for x in range(63, 69))
+            and all(g[y][x] for y in rows for x in (61, 62, 69)))
+
+
+def _striped_bar(g):
+    """A progress bar of moving diagonal stripes (INITIALIZING PROJECT, WAIT): a lit top and
+    bottom border, and between them five rows of 3 lit, 3 dark, each row one column to the
+    right of the row above. -> its (row, first column, last column), or None."""
+    h, w = len(g), len(g[0]) if g else 0
+    for y in range(h - 6):
+        row, x = g[y], 0
+        while x < w:
+            if not row[x]:
+                x += 1
+                continue
+            x0 = x
+            while x < w and row[x]:
+                x += 1
+            x1 = x - 1
+            if x1 - x0 < 30 or not all(g[y + 6][i] for i in range(x0, x1 + 1)):
+                continue
+            a, b = x0 + 4, x1 - 10          # inside the end caps, room for one period and the shift
+            inner = range(y + 1, y + 6)
+            # each row: 3 of every 6 lit, in one run (two edges in 6 columns, not a dither),
+            # repeating every 6 columns, and one column further right on the next row
+            if (all(sum(g[r][a:a + 6]) == 3 for r in inner)
+                    and all(sum(g[r][i] != g[r][i + 1] for i in range(a, a + 6)) == 2 for r in inner)
+                    and all(g[r][i] == g[r][i + 6] for r in inner for i in range(a, b))
+                    and all(g[r + 1][i + 1] == g[r][i] for r in inner[:-1] for i in range(a, b))):
+                return y, x0, x1
+    return None
+
+
+def screen_busy(screen):
+    """What shows the unit busy on a Screen: 'spinner' (the home title row's busy icon,
+    shown while a background job such as a project load or save runs; the Rytm MKII and the
+    A4 MKII draw the same one), 'loading box' (a striped bar: INITIALIZING PROJECT, WAIT,
+    LOADING '...', OVERBRIDGE SYNC, ERASING FLASH), or None. A unit loads in seconds where
+    the emulator loads at once, so a check made too early sees these."""
+    if screen is None:
+        return None
+    g = screen.rows()
+    if _spinner(g):
+        return 'spinner'
+    if _striped_bar(g):
+        return 'loading box'
+    return None
 
 
 def ours(m):
@@ -815,8 +887,21 @@ class Session:
             # else-tap=KEY [tries=N] (default 1): when the screen does not match (after the retries), tap
             # KEY, wait 0.8 s and check again, at most N times; then fail as usual. For a page key that
             # reopens a remembered subpage and toggles while on it (the Rytm's TRIG: page 1 / EUCLIDEAN).
+            # load-wait=S (default LOAD_WAIT_S, 0 = off): when the time is up, the screen still
+            # differs and shows the unit busy (screen_busy: the title row's spinner, a box with a
+            # striped bar) while the reference does not, keep polling for up to S seconds more;
+            # once the unit is no longer busy the check gets its own wait again (within S), for a
+            # screen still being drawn. It only ever waits longer: the comparison is unchanged.
+            # A screenshot the unit does not answer counts as no picture yet until the time is up.
             settle = 'settle' in a[1:]
             a = [w for w in a if w != 'settle']
+            given = [w for w in a[1:] if w.startswith('load-wait=')]
+            a = [w for w in a if not w.startswith('load-wait=')]
+            try:
+                load_wait = float(given[0][10:]) if given else LOAD_WAIT_S
+                assert 0 <= load_wait <= 600
+            except (ValueError, AssertionError):
+                raise ValueError('load-wait=S with 0 <= S <= 600, not %r' % given[0])
             else_tap = [w[9:] for w in a[1:] if w.startswith('else-tap=')]
             tries = [w[6:] for w in a[1:] if w.startswith('tries=')]
             if tries and not else_tap:
@@ -843,8 +928,8 @@ class Session:
             # matched; screens are polled about every 0.2 s plus one screenshot's round trip.
             t0, before = time.monotonic(), getattr(self, 'step_end', None)
             asked = [t0]
-            got = self.rpc.screenshot()
             if self.record_refs:
+                got = self.rpc.screenshot()
                 os.makedirs(os.path.dirname(refpath) or '.', exist_ok=True)
                 with open(refpath, 'wb') as fh:
                     fh.write(got.pixels)
@@ -857,39 +942,92 @@ class Session:
             wait_s = float(a[1]) if len(a) > 1 else 0
 
             def same(g):
+                if g is None:                # no picture: the unit did not answer the read
+                    return False
                 return g.pixels == want if span is None and cspan is None else not screen_diff(
                     g.pixels, want, g.w, g.h, span, cspan)[0]
 
+            shown, missed = [None], [0, None]   # the last picture the unit sent; reads unanswered, the last error
+
             def shoot():
                 asked[0] = time.monotonic()
-                return self.rpc.screenshot()
+                try:
+                    shown[0] = self.rpc.screenshot()
+                except TimeoutError as e:    # no picture yet: polled again while time is left
+                    missed[:] = [missed[0] + 1, e]
+                    say('  no answer to a screenshot (%s): no picture yet' % e)
+                    return None
+                return shown[0]
+
+            ref_busy = []                    # whether the reference itself shows the unit busy
+
+            def busy(g):
+                if g is None or not load_wait:
+                    return None
+                if not ref_busy:
+                    ref_busy.append(screen_busy(elkrpc.Screen(g.w, g.h, want)) if len(want) == len(g.pixels)
+                                    else 'unknown size')
+                return None if ref_busy[0] else screen_busy(g)
 
             matched = [None]                 # request time of the first shot of the match that held
+            grace = max(wait_s, LOAD_GRACE_S)   # after the last busy picture: time to finish drawing
 
             def poll(got, end):
+                due, hard, load = end, end + load_wait, [None, None]   # load: busy since, what showed it
+
+                def check(got):
+                    nonlocal end
+                    kind = busy(got)
+                    if kind:
+                        now = time.monotonic()
+                        if load[0] is None:
+                            load[:] = [now, kind]
+                        end = max(end, min(hard, now + grace))
+
+                def done(got):
+                    over = time.monotonic() - due
+                    if load[0] is not None and over > 0:
+                        waits = self.__dict__.setdefault('load_waits', [])
+                        waits.append((ref, load[1], round(over * 1000)))
+                        say('  %s: waited %d ms past its %g s for a load (%s showed)%s'
+                            % (ref, over * 1000, wait_s, load[1],
+                               '' if same(got) else '; the load wait ran out' if
+                               time.monotonic() >= hard else ''))
+                    return got
+                check(got)
                 while True:
                     while not same(got) and time.monotonic() < end:
                         time.sleep(0.2)
                         got = shoot()
+                        check(got)
                     if not same(got):
-                        return got
+                        return done(got)
                     matched[0] = asked[0]
                     if not settle:
-                        return got
+                        return done(got)
                     time.sleep(0.4)
                     got = shoot()
+                    check(got)
                     if same(got) or time.monotonic() >= end:
-                        return got
-            got = poll(got, time.monotonic() + wait_s)
+                        return done(got)
+            got = poll(shoot(), time.monotonic() + wait_s)
             for k in range(tries if else_tap else 0):
-                if same(got):
+                if same(got) or got is None:     # no tap into a unit that did not answer the read
                     break
                 say('  not %s yet: tap %s (%d of %d)' % (ref, else_tap[0], k + 1, tries))
                 self.keys.tap(else_tap[0], None)
                 time.sleep(0.8)
                 got = poll(shoot(), time.monotonic() + wait_s)
+            if not same(got) and shown[0] is None:
+                raise missed[1]              # no picture came at all: the read's own timeout
+            if not same(got) and same(shown[0]):
+                raise AssertionError('screen matched %s, but the read to confirm it (settle) went '
+                                     'unanswered' % ref)
             if not same(got):
+                got = shown[0]               # the last picture the unit sent
                 diff, text = screen_diff(got.pixels, want, got.w, got.h, span, cspan)
+                if missed[0]:
+                    text += ' (%d screenshot%s went unanswered)' % (missed[0], '' if missed[0] == 1 else 's')
                 stem = self.path(os.path.splitext(os.path.basename(ref))[0])
                 with open(stem + '-got.png', 'wb') as fh:
                     fh.write(got.png(4))
