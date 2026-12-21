@@ -100,5 +100,11 @@ class FailureType(unittest.TestCase):
                                        'detail': 'AssertionError: screen differs from x.bin'}])
 
 
+class MergeWait(unittest.TestCase):
+    def test_a_folded_wait_keeps_the_checks_load_wait(self):
+        self.assertEqual(testplan.merge_wait('wait 2', ['expect-screen home 3 load-wait=90 rows=1-8']),
+                         ['expect-screen home 5 settle load-wait=90 rows=1-8'])
+
+
 if __name__ == '__main__':
     unittest.main()

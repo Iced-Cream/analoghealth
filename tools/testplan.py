@@ -219,7 +219,7 @@ def merge_wait(line, following):
     if nxt[0][0].lower() != 'expect-screen':
         return None
     e = nxt[0]
-    keep = ('rows=', 'cols=', 'else-tap=', 'tries=')
+    keep = ('rows=', 'cols=', 'else-tap=', 'tries=', 'load-wait=')
     t = [x for x in e[2:] if not x.startswith(keep)]
     try:
         total = float(w[1]) + (float(t[0]) if t else 0)
@@ -618,9 +618,17 @@ class Plan:
             return None
         try:
             import importlib.util
-            spec = importlib.util.spec_from_file_location('elkbench_failtypes', path)
-            ft = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(ft)
+            spec = importlib.util.spec_from_file_location(
+                'elkbench_failtypes_%s' % hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:12], path)
+            ft = sys.modules.get(spec.name)
+            if ft is None:                   # registered first: its dataclass looks its module up
+                ft = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = ft
+                try:
+                    spec.loader.exec_module(ft)
+                except BaseException:
+                    sys.modules.pop(spec.name, None)
+                    raise
             self.log.flush()
             with open(os.path.join(self.run_dir, 'log.txt'), encoding='utf-8', errors='replace') as fh:
                 # not the commands it ran: the flasher's command line would make every failure a flash's
