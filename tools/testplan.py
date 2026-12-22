@@ -114,6 +114,7 @@ STALL_HAND = ('the %s stalled on its restart after the flash: the new OS is writ
               'and let it boot to its start screen. Nothing is reflashed')
 
 
+FAIL_ON_PURPOSE = 1            # ... and runsections.ON_PURPOSE_ENV, in the emulator
 PLAN_SECTIONS = 1              # this runner knows independent, always and recover sections (elkbench asks)
 
 
@@ -364,6 +365,7 @@ class Plan:
         self.pauses = None               # runpause.Pauses when the host lets the plan pause
         self.sent = False                # a step that may change the unit has run
         self.log_from = 0                # where log.txt starts for the next failure's type
+        self.fail_at = self.on_purpose = None    # the section to fail on purpose, and whether it did
         self.sections = None             # runsections.Sections of a plan that has any
         self.flash_ran = False           # the flasher was started (summary.json: flash_ran)
 
@@ -545,6 +547,10 @@ class Plan:
     def run(self):
         t0 = time.monotonic()
         digest = None
+        self.fail_at = os.environ.get(runsections.ON_PURPOSE_ENV)
+        if self.fail_at and not self.emulator:   # before the claim, the flash and the port
+            self.results.append(('fail on purpose', 'FAIL', 'only in the emulator: nothing was sent'))
+            return self.finish(t0, digest)
         try:
             mod = self.runner()
         except ImportError as e:
@@ -648,6 +654,12 @@ class Plan:
                     continue
                 self.note('[%s]' % name)
                 err, ran = self.section(link, name, list(lines))
+                if err is None and name == self.fail_at:
+                    self.on_purpose, failed = name, True
+                    self.results.append((name, 'FAIL', runsections.ON_PURPOSE_SAID))
+                    if self.sections:
+                        self.sections.stop = dict(runsections.ON_PURPOSE, missed_key=False)
+                    continue
                 if err is None:
                     self.results.append((name, 'ok', ''))
                     if self.pauses:
@@ -794,12 +806,16 @@ class Plan:
             summary['not_handed_over'] = p.why_not
         if s:
             summary.update(s.summary())
+        if self.on_purpose:
+            summary['on_purpose'] = self.on_purpose
+            summary.setdefault('stop', dict(runsections.ON_PURPOSE, missed_key=False))
         if self.stall:
             summary['stall'] = self.stall
         if self.flash_ran:
             summary['flash_ran'] = True
         if not ok:
-            failure = (p.done or p.repeats)[0]['failure'] if recovered else (
+            failure = dict(runsections.ON_PURPOSE) if first and first[0] == self.on_purpose else \
+                (p.done or p.repeats)[0]['failure'] if recovered else (
                 p and p.kind_of(first) or s and s.kind_of(first) or self.failure_type(first))
             if failure:
                 summary['failure'] = failure

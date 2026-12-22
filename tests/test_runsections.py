@@ -65,6 +65,37 @@ class Base(tr.Base):
         return [(c['section'], c['result']) for c in self.sum.get('cleanup', [])]
 
 
+class OnPurpose(Base):
+    PLAN = START + '[play]\nexpect-screen home\ntap UP\n[later]\ntap NO\n' + REC_OFF + '[on fail look]\nshot x.png\n'
+
+    def test_fails_after_its_steps_and_cleans_up(self):
+        self.env(ANALOGRUN_FAIL_ON_PURPOSE='play')
+        self.assertEqual(self.run_plan(self.PLAN), 1, self.out)
+        self.assertIn('tap UP', self.unit.log)            # its own steps ran
+        self.assertNotIn('tap NO', self.unit.log)         # nothing after it but the readouts and the cleanup
+        self.assertEqual(self.cleanup(), [('always record off', 'ran')])
+        self.assertEqual((self.sum['on_purpose'], self.sum['pass'], self.sum['failure']['type']), ('play', False, 'on purpose'))
+        self.assertEqual([s['step'] for s in self.sum['steps'] if s['result'] == 'FAIL'], ['play'])
+        self.assertIn('FAIL (', self.out)
+
+    def test_a_plan_without_sections_too(self):          # a part of a plan that a host runs in parts
+        self.env(ANALOGRUN_FAIL_ON_PURPOSE='start')
+        self.assertEqual(self.run_plan(START), 1, self.out)
+        self.assertEqual((self.sum['on_purpose'], self.sum['stop']['missed_key']), ('start', False))
+
+    def test_a_real_failure_is_no_purpose(self):
+        self.env(ANALOGRUN_FAIL_ON_PURPOSE='play')
+        self.run_plan(self.PLAN.replace('tap UP', 'expect-screen menu'))
+        self.assertNotIn('on_purpose', self.sum)
+        self.assertNotEqual(self.sum['failure'] and self.sum['failure']['type'], 'on purpose')
+
+    def test_never_on_a_unit(self):
+        self.env(ANALOGRUN_FAIL_ON_PURPOSE='play')
+        self.run_plan(self.PLAN, head='emulator = no\n')
+        self.assertEqual(self.unit.log, [])
+        self.assertIn('only in the emulator', self.out)
+
+
 class Independent(Base):
     PLAN = START + '[independent menu]\nexpect-screen home\nexpect-screen menu\n[after]\nexpect-screen home\ntap NO\n'
 

@@ -26,6 +26,10 @@ never improves a result. It runs after the [on fail] readouts, so that they see 
 A host that runs a plan in parts gives the always sections as a part of their own, with what went
 before in ANALOGRUN_AFTER (JSON: failed, sent, actor, missed_key, type). ANALOGRUN_CLAIM_CHECK (a JSON
 command, exit 0: held) lets it say whether the claim is still held.
+
+ANALOGRUN_FAIL_ON_PURPOSE names a section that counts as failed once all its steps went through, so that
+an emulator run shows what the cleanup does after a failure. In the emulator only: a run on a unit
+refuses it. The run is a FAIL as any other, and its summary says `on_purpose`.
 """
 import json
 import os
@@ -39,9 +43,15 @@ KINDS = ('independent', 'always', 'recover')
 NAME = re.compile(r'^(independent|always|recover)\s+(\S.*)$', re.I)
 AFTER_ENV = 'ANALOGRUN_AFTER'
 CLAIM_ENV = 'ANALOGRUN_CLAIM_CHECK'
+ON_PURPOSE_ENV = 'ANALOGRUN_FAIL_ON_PURPOSE'
 WENT_ON_EXIT = 21               # only independent sections failed: the run went on to its end
 TEST_PROJECT = 'a test project'  # the write policy's word for a test project's kit 1
 NO_SENDS = ('ping', 'stats', 'shot', 'wait', 'say', 'expect-screen', 'dump', 'peek-set', 'try')
+
+
+ON_PURPOSE_SAID = 'failed on purpose, after its steps passed, to show the cleanup'
+ON_PURPOSE = {'type': 'on purpose', 'sent': 'yes', 'actor': 'thread', 'flash_outcome': None,
+              'reason': 'the run was asked to fail there'}
 
 
 def kind(name):
