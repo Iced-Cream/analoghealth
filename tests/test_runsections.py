@@ -222,6 +222,10 @@ class Always(Base):
         testplan.Plan.flash = lambda p: (_ for _ in ()).throw(RuntimeError('flash failed: x'))
         self.addCleanup(setattr, testplan.Plan, 'flash', real)
         self.refused('ended before the plan', body, head='flash = x.syx\n')
+        # a host's earlier part flashed after keys had been sent
+        self.env(**{runsections.AFTER_ENV: json.dumps({'failed': True, 'sent': True, 'type': 'flash'})})
+        self.unit.log.clear()
+        self.refused('a flash failed or stalled', REC_OFF)
 
     def test_skipped_in_a_passing_run_is_a_fail(self):
         self.kit = ('MINE', 'not a test project')

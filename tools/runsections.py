@@ -79,6 +79,11 @@ def check(path, steps, unit, digi=()):
                              'it knows (an expect-screen without else-tap=, before any key)' % (path, name))
 
 
+def first_line(text):
+    """A failure without the picture of its pixels, which the run's result shows once."""
+    return (text or '').split('\n', 1)[0]
+
+
 def at_first_screen(ran):
     """Whether a section failed at its first screen check, with nothing sent before it."""
     ops = [runpause.op_of(l) for l in ran]
@@ -248,7 +253,7 @@ class Sections:
             return 'the claim could not be checked: %s' % e
 
     def end(self, name, lines, result, why, word):
-        rec = {'section': name, 'result': result, 'why': why, 'cleans': cleans(lines)}
+        rec = {'section': name, 'result': result, 'why': first_line(why), 'cleans': cleans(lines)}
         self.cleanup.append(rec)
         self.plan.results.append((name, word, '%s: %s' % (result, why) if why else ''))
 
@@ -285,7 +290,7 @@ class Sections:
     def lines(self):
         """What the sections did, for the run's result."""
         out = ['independent [%s] failed, %s: %s' % (
-            r['section'], 'the run went on' if r['went_on'] else 'and the run stopped (%s)' % r['why'], r['detail'])
+            r['section'], 'the run went on' if r['went_on'] else 'and the run stopped (%s)' % r['why'], first_line(r['detail']))
             for r in self.independent]
         for c in self.cleanup:
             out.append('cleanup [%s] %s%s' % (c['section'], c['result'], '' if c['result'] == 'ran' else
