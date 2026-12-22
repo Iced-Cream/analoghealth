@@ -1475,6 +1475,14 @@ def main(argv=None):
     return rc
 
 
+def active_project(s):
+    """-> (the name of the active project's stored kit 1, what the local write policy says of it, or
+    None without a policy). A read only."""
+    msgs = s.capture(request=s.dump_request(KIT_REQUEST, 0), wait=5.0, quiet=0.5)
+    name = unitdata.kit_name(msgs[0])
+    return name, writepolicy.describe_active(name)
+
+
 def _main(ap, args):
     if args.cmd == 'data' and args.op in ('put', 'roundtrip', 'clear') and not args.yes:
         ap.error('data %s replaces the object on the unit: add --yes' % args.op)
@@ -1533,9 +1541,7 @@ def _main(ap, args):
             pid, name = s.rpc.ping()
             say('%s (product id 0x%02X), OS %s' % (name, pid, s.rpc.version()))
         elif args.cmd == 'active':
-            msgs = s.capture(request=s.dump_request(KIT_REQUEST, 0), wait=5.0, quiet=0.5)
-            name = unitdata.kit_name(msgs[0])
-            note = writepolicy.describe_active(name)
+            name, note = active_project(s)
             say('active project: kit 1 is %r%s' % (name, ' (%s)' % note if note else ''))
         elif args.cmd == 'dump-capture':
             msgs = s.capture(args.keys, request, args.wait, args.quiet)

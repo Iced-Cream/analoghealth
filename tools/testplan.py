@@ -68,6 +68,11 @@ reflash and no port opened; the person reads the screen and power cycles the uni
 apart when the plan reads stats; then the plan's steps. A power cycle not seen on USB
 fails the flash and keeps the claim (the unit stays marked as stalled in elklock).
 
+Sections named `[independent NAME]`, `[always NAME]` and `[recover NAME]` (Rytm and A4) are a check whose
+failure does not stop the run, cleanup that runs at the end however it went, and written steps for a
+handover: runsections.py says when each runs. A run whose only failures are independent sections ends
+with exit 21; it is a FAIL like any other.
+
 With ANALOGRUN_HANDOVER_FILE set (elkbench), a Rytm or A4 plan pauses at an unexpected state instead
 of ending: runpause.py. Without it nothing changes.
 
@@ -89,6 +94,7 @@ import sys
 import time
 
 import runpause
+import runsections
 
 KEY = re.compile(r'^([a-z][a-z0-9-]*)\s*=\s*(.*)$')
 # elkflash's exit code when the unit hung on its restart after the commit (on USB, never left it,
@@ -106,6 +112,9 @@ STALL_HAND = ('the %s stalled on its restart after the flash: the new OS is writ
               'over MIDI now. First read its screen by eye and note what it shows (expected: SUCCESS! '
               'REBOOTING) and the time. Then power cycle it by hand: switch it off, wait 10 s, switch it on, '
               'and let it boot to its start screen. Nothing is reflashed')
+
+
+PLAN_SECTIONS = 1              # this runner knows independent, always and recover sections (elkbench asks)
 
 
 class FlashStalled(RuntimeError):
@@ -209,6 +218,7 @@ def parse(path):
     if not steps:
         raise ValueError('%s: no [step] sections' % path)
     check_on_fail(path, steps)
+    runsections.check(path, steps, settings.get('unit', 'rytm'), DIGI_UNITS)
     return settings, steps
 
 
@@ -352,6 +362,9 @@ class Plan:
         self.claimed = False
         self.stall = None                # the flash's stall branch: {'flash', 'cycled'}
         self.pauses = None               # runpause.Pauses when the host lets the plan pause
+        self.sent = False                # a step that may change the unit has run
+        self.log_from = 0                # where log.txt starts for the next failure's type
+        self.sections = None             # runsections.Sections of a plan that has any
         self.flash_ran = False           # the flasher was started (summary.json: flash_ran)
 
     def rel(self, p):
@@ -360,6 +373,11 @@ class Plan:
     def note(self, text):
         self.log.write(text + '\n')
         self.log.flush()
+
+    def mark(self):
+        """The next failure is typed from here on in log.txt."""
+        self.log.flush()
+        self.log_from = os.path.getsize(os.path.join(self.run_dir, 'log.txt'))
 
     def call(self, cmd, cwd=None, timeout=600):
         """Run a command, its output to the log; -> (returncode, last output line)."""
@@ -542,6 +560,8 @@ class Plan:
     def run_with(self, runner, t0):
         link = Link(self, runner)
         digest = None
+        if any(runsections.kind(n) for n, _ in self.steps):
+            self.sections = runsections.Sections(self, link, runner)
         try:
             rc, last = self.lock('claim', self.unit, '--for', 'test plan ' + self.name,
                                  '--wait', '--timeout', '10m')
@@ -577,9 +597,14 @@ class Plan:
                 except Exception as e:           # noqa: BLE001
                     self.results.append(('flash', 'FAIL', str(e)))
                     return self.finish(t0, digest)
-            link.open()
+            try:
+                link.open()
+            except Exception as e:               # noqa: BLE001
+                if not (self.sections and self.sections.own_part()):
+                    raise
+                self.note('the port did not open: %s' % e)    # the cleanup asks again, and says why it can't start
             pause_file = os.environ.get(runpause.ENV)
-            if pause_file and self.unit not in DIGI_UNITS and not link.session.record_refs:
+            if pause_file and link.session is not None and self.unit not in DIGI_UNITS and not link.session.record_refs:
                 self.pauses = runpause.Pauses(self, link, pause_file)
             failed = False
             if stall:
@@ -597,6 +622,8 @@ class Plan:
                 except Exception as e:           # noqa: BLE001
                     self.results.append(('stall readback', 'FAIL', '%s: %s' % (type(e).__name__, e)))
                     failed = True
+                    if self.sections:
+                        self.sections.stopped('stall readback', line)
             i = 0
             while i < len(self.steps):
                 name, lines = self.steps[i]
@@ -610,6 +637,12 @@ class Plan:
                         self.results.append((name, 'skip', 'no answer from the unit' if failed else
                                              'nothing failed'))
                     continue
+                sec = runsections.kind(name)
+                if sec == 'always':
+                    continue                     # at the end, below
+                if sec == 'recover':
+                    self.results.append((name, 'skip', 'only by name, in a handover'))
+                    continue
                 if failed or (self.emulator and name.endswith('(hardware)')):
                     self.results.append((name, 'skip', ''))
                     continue
@@ -619,13 +652,21 @@ class Plan:
                     self.results.append((name, 'ok', ''))
                     if self.pauses:
                         self.pauses.passed(i - 1)
+                    if self.sections:
+                        self.sections.fresh = False
                     continue
                 self.results.append((name, 'FAIL', '%s: %s' % (type(err).__name__, err)))
+                if self.sections and self.sections.goes_on(name, ran):
+                    continue
                 to = self.pauses.failed(i - 1, ran[-1], ran) if self.pauses else None
                 if to is None:
                     failed = True
+                    if self.sections:
+                        self.sections.stopped(name, ran[-1])
                 else:
                     i = to
+            if self.sections:
+                self.sections.clean(any(r[1] == 'FAIL' for r in self.results))
         finally:
             link.close()
             if hasattr(runner, 'OUT'):
@@ -664,6 +705,8 @@ class Plan:
         line = lines[k]
         self.note('  ' + line)
         words = shlex.split(line, comments=True)
+        if words and words[0].lower() not in runsections.NO_SENDS:
+            self.sent = True
         merged = None if session.record_refs else merge_wait(line, lines[k + 1:k + 3])
         if merged:
             # wait N then expect-screen: poll from now instead, so the
@@ -713,7 +756,7 @@ class Plan:
                     raise
             self.log.flush()
             with open(os.path.join(self.run_dir, 'log.txt'), encoding='utf-8', errors='replace') as fh:
-                fh.seek(self.pauses.log_from if self.pauses else 0)    # past failures already dealt with
+                fh.seek(max(self.log_from, self.pauses.log_from if self.pauses else 0))    # past failures already dealt with
                 # not the commands it ran: the flasher's command line would make every failure a flash's
                 text = ''.join(l for l in fh if not l.startswith('$ '))
             if first:
@@ -730,6 +773,9 @@ class Plan:
             return {'error': '%s: %s' % (type(e).__name__, e)}
 
     def finish(self, t0, digest):
+        s = self.sections
+        if s:
+            s.not_reached()
         ok = all(r[1] != 'FAIL' for r in self.results) and any(r[1] == 'ok' for r in self.results)
         first = next((r for r in self.results if r[1] == 'FAIL'), None)
         summary = {'plan': self.path, 'name': self.name, 'unit': self.unit, 'emulator': self.emulator,
@@ -746,13 +792,15 @@ class Plan:
             summary.update(verdict=verdict, handovers=p.done, repeated_reads=p.repeats)
         if p and p.why_not:
             summary['not_handed_over'] = p.why_not
+        if s:
+            summary.update(s.summary())
         if self.stall:
             summary['stall'] = self.stall
         if self.flash_ran:
             summary['flash_ran'] = True
         if not ok:
             failure = (p.done or p.repeats)[0]['failure'] if recovered else (
-                p and p.kind_of(first) or self.failure_type(first))
+                p and p.kind_of(first) or s and s.kind_of(first) or self.failure_type(first))
             if failure:
                 summary['failure'] = failure
         with open(os.path.join(self.run_dir, 'summary.json'), 'w', encoding='utf-8') as fh:
@@ -763,7 +811,8 @@ class Plan:
             print('the %s STALLED on its restart and was not seen power-cycled: the claim is kept' % self.unit,
                   file=self.stdout)
         if self.claimed:
-            note = 'test plan %s: %s' % (self.name, verdict if ok or recovered else 'FAIL at %s' % first[0])
+            note = 'test plan %s: %s' % (self.name, verdict if ok or recovered else 'FAIL at %s' % (
+                first[0] if first else 'a step before its cleanup'))
             if self.stall:
                 note += "; the flash stalled on its restart, power cycled by hand"
             if self.settings.get('note'):
@@ -781,10 +830,13 @@ class Plan:
                 'not seen power-cycled, the unit stays marked as stalled and the claim is kept'))
         if p:
             lines += p.lines()
-        if first and not recovered:
+        if s:
+            lines += s.lines()
+        if first and not recovered and not (s and s.failed_before):    # else the first one came before this part
             lines.append('first failure, %s: %s' % (first[0], first[2]))
         print('\n'.join(lines), file=self.stdout)
-        return runpause.RECOVERED_EXIT if recovered else 0 if ok else 1
+        return runpause.RECOVERED_EXIT if recovered else 0 if ok else \
+            runsections.WENT_ON_EXIT if s and s.went_on_only() else 1
 
 
 def run_plan(path, port=None, quiet=False, din=None, din_probe=None):

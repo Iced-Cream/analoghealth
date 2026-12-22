@@ -33,6 +33,7 @@ import time
 ENV = 'ANALOGRUN_HANDOVER_FILE'
 LIMIT_S = 900                  # s one handover may take
 MOST = 3                       # handovers in one run, over all its parts
+CPU_GAP = 2                    # s between the two CPU readings
 CPU_END = 98.0                 # % CPU after a missed key at which the run ends
 ANSWER_WAIT = 60               # s to wait for a silent unit to answer again
 REPEATS = 3                    # reads repeated in one part
@@ -47,6 +48,7 @@ NOT_CHECKS = ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay', 'wait'
 KEYS = ('tap', 'hold', 'release', 'keys', 'turn', 'pad', 'padplay', 'tap-noreply')
 SLOT_WRITES = ('save-project', 'save-kit', 'send')
 SETUP_NAMES = ('start', 'setup', 'cleanup')
+LATE = re.compile(r'^(always|recover)\s', re.I)
 CPU_LINE = re.compile(r'CPU (\d+(?:\.\d+)?) %')
 
 
@@ -91,6 +93,35 @@ def first_screen(lines):
         if op not in ('', 'say', 'wait', 'shot'):
             return None
     return None
+
+
+def quiet_step(plan, link, line):
+    """Run `line`; -> whether it passed. Its failure is noted only."""
+    if link.session is None:
+        return False
+    try:
+        plan.note('  ' + line)
+        link.session.step(line)
+        return True
+    except Exception as e:               # noqa: BLE001
+        plan.note('    failed: %s: %s' % (type(e).__name__, e))
+        return False
+
+
+def cpu(plan, link):
+    """The higher of two CPU readings, or None when the build gives none."""
+    plan.log.flush()
+    log = os.path.join(plan.run_dir, 'log.txt')
+    at = os.path.getsize(log)
+    if not quiet_step(plan, link, 'stats'):
+        return None
+    time.sleep(CPU_GAP)
+    quiet_step(plan, link, 'stats')
+    plan.log.flush()
+    with open(log, encoding='utf-8', errors='replace') as fh:
+        fh.seek(at)
+        got = [float(x) for x in CPU_LINE.findall(fh.read())]
+    return max(got) if got else None
 
 
 def read_json(path, default=None):
@@ -341,7 +372,8 @@ class Pauses:
                 h['n'], h['section'], h.get('action', 'ended'), h.get('cause') or 'not said',
                 h.get('screen_check') or 'the run did not go on',
                 '; a failed check of what the plan tests: it stays FAIL' if h['feature_check'] else ''))
-            out += ['handover %d sent: %s%s' % (h['n'], s.get('step'), '' if s.get('ok', True) else ' (failed)')
+            out += ['handover %d sent%s: %s%s' % (h['n'], ', from [%s]' % s['recover'] if s.get('recover') else '',
+                                                  s.get('step'), '' if s.get('ok', True) else ' (failed)')
                     for s in h['steps']]
         if self.why_not:
             out.append('not handed over: ' + self.why_not)
@@ -350,30 +382,11 @@ class Pauses:
     # --- small parts --------------------------------------------------------------------
 
     def quiet_step(self, line):
-        if self.link.session is None:
-            return False
-        try:
-            self.plan.note('  ' + line)
-            self.link.session.step(line)
-            return True
-        except Exception as e:           # noqa: BLE001
-            self.plan.note('    failed: %s: %s' % (type(e).__name__, e))
-            return False
+        return quiet_step(self.plan, self.link, line)
 
     def cpu(self):
         """The higher of two CPU readings, or None when the build gives none."""
-        self.plan.log.flush()
-        log = os.path.join(self.plan.run_dir, 'log.txt')
-        at = os.path.getsize(log)
-        if not self.quiet_step('stats'):
-            return None
-        time.sleep(2)
-        self.quiet_step('stats')
-        self.plan.log.flush()
-        with open(log, encoding='utf-8', errors='replace') as fh:
-            fh.seek(at)
-            got = [float(x) for x in CPU_LINE.findall(fh.read())]
-        return max(got) if got else None
+        return cpu(self.plan, self.link)
 
     def mark(self):
         """The next failure is typed from here on in log.txt, not from what this one left there."""
@@ -385,6 +398,8 @@ class Pauses:
 
     def runs(self, i):
         name = self.plan.steps[i][0]
+        if LATE.match(name.strip()):     # not part of the plan's flow (runsections.py)
+            return False
         return not (self.plan.emulator and name.endswith('(hardware)'))
 
     def after(self, i, index=False):
