@@ -5,6 +5,7 @@
 asked: no MIDI device is opened, and no key session (that is test_keys.py)."""
 from pathlib import Path
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1169,6 +1170,22 @@ class PlanTest(unittest.TestCase):
         rc, out = self.run_plan(head + '[a]\nwait 0\n' + tail, quiet=False)
         self.assertEqual(rc, 0, out)                                       # nothing failed: skipped
         run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        self.assertEqual((run / 'steps.txt').read_text().splitlines(), ['wait 0'])
+
+    def test_a_flash_done_before_the_run(self):
+        """ANALOGRUN_FLASH_DONE: the flash step passes and sends nothing, the steps run, the summary names the file."""
+        img = Path(self.tmp.name, 'X.syx')
+        img.write_bytes(b'abc')
+        digest = hashlib.sha256(b'abc').hexdigest()
+        head = self.fake_runner() + 'flash = X.syx\nelkflash = no-such-folder\n'
+        with unittest.mock.patch.dict(os.environ, {'ANALOGRUN_FLASH_DONE': digest + ' OS X read twice'}):
+            rc, out = self.run_plan(head + '[a]\nwait 0\n', quiet=False)
+        self.assertEqual(rc, 0, out)
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        summ = json.loads((run / 'summary.json').read_text())
+        flash = next(s for s in summ['steps'] if s['step'] == 'flash')
+        self.assertEqual((summ['pass'], summ['flash_sha256'], flash['result']), (True, digest, 'ok'))
+        self.assertIn('OS X read twice', flash['detail'])
         self.assertEqual((run / 'steps.txt').read_text().splitlines(), ['wait 0'])
 
     def test_on_fail_is_last_and_reads_only(self):
