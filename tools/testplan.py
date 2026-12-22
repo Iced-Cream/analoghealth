@@ -98,6 +98,9 @@ KEY = re.compile(r'^([a-z][a-z0-9-]*)\s*=\s*(.*)$')
 STALL_EXIT = 5
 STALL_SEEN_WAIT = 90           # s after the person's "done" for usb-cycle to see the unit back
 STALL_WATCH_LIMIT = 4 * 3600   # s usb-cycle watches at most
+# 'SHA256 WHY': the plan's OS file is on the unit already, proven by the program that starts the run
+# (elkbench, after a flash whose restart came late). The flash step then sends nothing.
+FLASH_DONE_ENV = 'ANALOGRUN_FLASH_DONE'
 STALL_STATS_GAP = 30           # s between the readback's two stats reads (analoghealth builds)
 STALL_HAND = ('the %s stalled on its restart after the flash: the new OS is written, and nothing can read it '
               'over MIDI now. First read its screen by eye and note what it shows (expected: SUCCESS! '
@@ -378,6 +381,12 @@ class Plan:
         g = self.settings.get
         image = self.rel(g('flash'))
         digest = sha256(image)
+        if os.environ.get(FLASH_DONE_ENV):
+            # whoever started this run flashed the image already and read its OS back: nothing is sent
+            done, _, why = os.environ[FLASH_DONE_ENV].partition(' ')
+            if done != digest:
+                raise RuntimeError('%s names another OS file than flash =' % FLASH_DONE_ENV)
+            return digest, 'flashed before this run: ' + (why or 'no detail given')
         if not self.emulator:
             ok, why = self.emulator_gate(digest)
             if not ok:
