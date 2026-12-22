@@ -194,6 +194,22 @@ class Recovery(Base):
         self.assertEqual(self.seen[1]['until'], self.seen[0]['until'])
         self.assertEqual(len(self.sum['handovers']), 1)
 
+    def test_the_pause_says_when_the_runner_has_the_port(self):
+        real, states = self.unit.module, []
+
+        def module():
+            m = real()
+            opened = m.open_port
+            m.open_port = lambda name: (states.append((runpause.read_json(self.pause) or {}).get('resuming')),
+                                        opened(name))[1]
+            return m
+        self.unit.module = module
+        self.unit.screen = 'menu'
+        self.answer(([], 'retry'), (['keys home'], 'retry'))
+        self.assertEqual(self.run_plan('[start]\nexpect-screen home\n'), runpause.RECOVERED_EXIT)
+        self.assertEqual(states, [None, True, True])
+        self.assertNotIn('resuming', self.seen[1])                 # refused: it waits again
+
     def test_no_screen_to_check_is_said(self):
         self.unit.missed = 1
         self.answer(([], 'retry'))

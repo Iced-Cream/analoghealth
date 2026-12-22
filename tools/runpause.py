@@ -278,6 +278,8 @@ class Pauses:
             if not a:
                 time.sleep(POLL)
                 continue
+            # the port is this runner's again from here until it says it still waits: no hand steps meanwhile
+            write_json(self.path, dict(rec, resuming=True))
             remove(self.path + '.answer')
             rec['cause'] = a.get('cause') or rec.get('cause')
             action = a.get('action')
