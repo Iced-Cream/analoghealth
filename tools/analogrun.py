@@ -29,6 +29,14 @@ Ping) picks its SysEx device byte.
 Steps (one per line or separated by ';'; '#' starts a comment):
 
     tap KEY [MS]          press and release (analoghealth build)
+    tap-noreply KEY [MS]  press and release KEY where the unit may never answer (a key that
+                          crashes the firmware): no answer is logged as "no answer
+                          (expected)", not a failure; the key session is then given up
+                          (a cancel is tried first, so no key stays held if the unit still
+                          takes it), and later steps should be `try` readouts only
+    try STEP...           a readout step (ping, dump, peek-set, stats, shot) that may get no
+                          answer: a timeout is logged as "try: no answer: ..." and the run
+                          goes on; it checks nothing (not an assertion)
     hold KEY [MS]         press; the firmware lets go after MS (default its maximum, 2 s);
                           key revision 5 holds up to 4 keys at once, each with its own MS
     release KEY
@@ -55,8 +63,17 @@ Steps (one per line or separated by ';'; '#' starts a comment):
                           cols=A-B columns A..B only (a dialog whose box width follows
                           a name, say);
                           settle: a match must still hold 0.4 s later;
+                          a match logs how long it waited, in ms, from the step's start
+                          and from the end of the step before (a save's YES tap, say);
                           else-tap=KEY [tries=N]: on a mismatch tap KEY and check again,
-                          N times at most (default 1, up to 4), before failing
+                          N times at most (default 1, up to 4), before failing;
+                          load-wait=S (default 60, 0 = off): a screen that still differs
+                          when the time is up but shows the unit busy (the home title
+                          row's spinner, a box with a striped bar such as INITIALIZING
+                          PROJECT or WAIT) is polled up to S s more, unless the reference
+                          shows it too; the log says how long a check waited for a load.
+                          A screenshot the unit does not answer is no picture yet until
+                          the time is up
     cc CH NUM VAL [din]   MIDI channel 1-16; din: into the unit's DIN MIDI input (--din),
                           not USB (the same for nrpn, note, bend and at)
     nrpn CH MSB LSB VAL [din]  VAL 0-16383 (CC 99, 98, 6, 38)
@@ -64,9 +81,32 @@ Steps (one per line or separated by ';'; '#' starts a comment):
     bend CH VAL [din]     pitch bend, VAL -8192..8191 (0 = centre)
     at CH VAL [din]       channel aftertouch (pressure) 0-127
     at CH NOTE VAL [din]  polyphonic aftertouch of one note
+    pc CH PROG [din]      program change 0-127
+    spp BEATS             Song Position Pointer (F2 lsb msb), BEATS 0-16383 MIDI beats
+                          (16th notes); USB only
     wait S
     stats                 one analoghealth CPU/DSP/heap line
     dump ADDR LEN FILE    DDR to a file (analoghealth)
+    peek-set FILE ITEM..  several reads into one file, ITEM ADDR:LEN or [PTR]+OFF:LEN
+                          (through the u32 at PTR); see peekset.py (analoghealth)
+    peek-grown FILE A B C BASEPTR MAXBYTES  the blocks a heap bitmap gained: bits clear
+                          in peek-set file A and set in B and C, the units around them
+                          read (unit 0 at [BASEPTR]); see peekset.py (analoghealth)
+    drive-put WAV PATH [gap=MS]  upload WAV (16-bit PCM, 48 kHz) to the +Drive file PATH in the
+                          background over this port, MS ms between 8 KB blocks (default 50),
+                          while the next steps run (driveput.py); the write policy's
+                          check_sample_path is asked first; one at a time
+    drive-put-wait S [completed|cut|error|any]  wait up to S seconds for it to end and fail
+                          unless it ended so (default completed); still running after S:
+                          stopped before its next block (cut). The steps' end stops one too.
+    telos-read-loop NAME [every=MS]  TELOS READ (0x0B, Drive Loader protocol 2) of the loader's
+                          file NAME (.build .status .store .units active, or a listed .elemod),
+                          whole, again and again, MS ms apart (default 200), in the background
+                          over this port while the next steps run (telosread.py); reads only
+    telos-read-loop-stop [min=N] [max-gap=S]  stop it and report its whole reads, BUSY answers,
+                          reads the file changed under, errors and the longest gap between
+                          reads; fail on any READ error, on fewer than N whole reads (default
+                          1), and on a gap over S seconds. The steps' end stops one too.
     send FILE.syx [din]   send the SysEx messages in a file (e.g. a saved dump); din: into
                           the unit's DIN MIDI input (--din), the write policy still asked
                           over USB
@@ -84,6 +124,12 @@ Steps (one per line or separated by ';'; '#' starts a comment):
                           value, CC 6 << 7 | CC 38 when a CC 38 follows, else CC 6).
                           The ports are opened to keep short messages only when a step
                           asks for them, so SysEx-only runs read them as before
+    capture FILE.txt S [any|none] short realtime[=noclock] [rt=XX].. [din]
+                          the same, keeping real-time bytes too (F8 clock, FA start,
+                          FB continue, FC stop, FE, FF), one per line; realtime=noclock
+                          keeps all of them but clock F8; each rt=XX (hex F8-FF, implies
+                          short and realtime) stops the run unless that byte came. The
+                          ports keep real-time bytes only when a step asks for them
     ping                  the unit's product, name and OS version (RPC Ping, read-only)
     save-project N NAME SEQ  key-driven SAVE PROJECT into slot N (keys SEQ, ending on the
                           save), checked, then renamed NAME; slot N must be empty (a
@@ -125,6 +171,7 @@ import os
 import shlex
 import struct
 import sys
+import threading
 import time
 
 import elkrpc
@@ -132,7 +179,8 @@ import shortmsg
 import testplan
 import unitdata
 import writepolicy
-from analogusb import Diag, RemoteKeys, decode_stats, key_sequence, peek, play_sequence, req_stats, pad_caps
+from analogusb import Diag, PEEK_RANGES, RemoteKeys, decode_stats, key_sequence, peek, play_sequence, req_stats, pad_caps
+import peekset
 import analogpads
 
 ELEKTRON = bytes([0xF0, 0x00, 0x20, 0x3C])
@@ -141,6 +189,11 @@ RYTM, FOUR = 0x07, 0x06
 # RPC Ping product id -> dump device byte. By id, not name: the A4 MKII OS
 # answers "Analog Four" on a unit but "Analog Keys" in the emulator.
 DUMP_DEVICES = {0x10: RYTM, 0x0E: FOUR}       # Analog Rytm MKII, Analog Four MKII
+
+
+def readable(addr, length):
+    """Inside one of analoghealth's peek ranges (DDR, the SRAM)."""
+    return any(lo <= addr and addr + length <= hi for lo, hi in PEEK_RANGES)
 
 
 def dump_device(pid, name=''):
@@ -159,6 +212,10 @@ def dump_request(kind, number=0, device=RYTM):
                   0x00, 0x00, 0x00, 0x05, 0xF7])
 
 
+# the steps `try` may wrap: readouts only, which change nothing on the unit
+TRY_OPS = ('ping', 'dump', 'peek-set', 'stats', 'shot')
+
+
 def channel(ch):
     """MIDI channel 1-16 -> the status nibble 0-15."""
     if not 1 <= ch <= 16:
@@ -172,6 +229,20 @@ def data7(v):
     return v
 
 
+def spp_beats(a):
+    """An spp step's words after spp -> BEATS: one integer 0..16383 (as int(x, 0) reads it).
+    USB only: no trailing din."""
+    if len(a) != 1:
+        raise ValueError('spp BEATS: one number 0..16383 (USB only), not %r' % ' '.join(a))
+    try:
+        beats = int(a[0], 0)
+    except ValueError:
+        raise ValueError('spp BEATS: an integer 0..16383, not %r' % a[0]) from None
+    if not 0 <= beats <= 16383:
+        raise ValueError('spp BEATS: 0..16383, not %d' % beats)
+    return beats
+
+
 class Tap:
     """The Port, keeping every SysEx that arrives so a dump sent while another
     request waits for its reply is not lost."""
@@ -181,6 +252,20 @@ class Tap:
         self.seen = []
         self.since = None                # a list while a capture step is listening
         self.since_short = None          # the same for short messages (a port opened short)
+        # While a drive-put uploads in the background (shared > 0), two threads use the port:
+        # one reads it at a time (_pull), what arrives goes to seen for both, and each thread's
+        # receive returns what arrived since that thread's last send or receive (_cursor).
+        self.shared = 0
+        self._lock = threading.RLock()
+        self._pull = threading.Lock()
+        self._send = threading.Lock()
+        self._cursor = {}
+
+    def share(self, on):
+        with self._lock:
+            self.shared += 1 if on else -1
+            if self.shared == 0:
+                self._cursor.clear()
 
     @property
     def short(self):
@@ -197,12 +282,19 @@ class Tap:
             self.since_short = []
 
     def send(self, data):
-        self.port.send(data)
+        if self.shared:
+            with self._lock:
+                self._cursor[threading.get_ident()] = len(self.seen)
+        with self._send:
+            self.port.send(data)
 
     def send_short(self, *data):
-        self.port.send_short(*data)
+        with self._send:
+            self.port.send_short(*data)
 
     def receive(self, seconds=1.0, until=None):
+        if self.shared:
+            return self._receive_shared(seconds, until)
         msgs = self.port.receive(seconds, until)
         self.seen.extend(msgs)
         if self.since is not None:
@@ -213,8 +305,38 @@ class Tap:
                 self.since_short.extend(shorts)
         return msgs
 
+    def _receive_shared(self, seconds, until):
+        """receive while another thread uses the port too: short reads, one thread at a time,
+        everything kept in seen; -> what arrived since this thread's last send or receive."""
+        tid = threading.get_ident()
+        end = time.monotonic() + seconds
+        with self._lock:
+            cur = self._cursor.get(tid, len(self.seen))
+        while True:
+            with self._pull:
+                got = self.port.receive(min(0.02, max(end - time.monotonic(), 0)))
+                shorts = self.port.take_short() if self.short else []
+            with self._lock:
+                self.seen.extend(got)
+                if self.since is not None:
+                    self.since.extend(got)
+                if self.since_short is not None:
+                    self.since_short.extend(shorts)
+                msgs = self.seen[cur:]
+            if until is not None and until(msgs):
+                break
+            if time.monotonic() >= end:
+                break
+            if not got:
+                time.sleep(0.002)
+        with self._lock:
+            self._cursor[tid] = cur + len(msgs)
+        return msgs
+
 
 OUT = None                       # --quiet points this at a log (None: stdout)
+LOAD_WAIT_S = 60                 # expect-screen's default load-wait=S (screen_busy)
+LOAD_GRACE_S = 2.0               # its time to finish drawing after the last busy picture, at least
 
 
 def say(*args, **kw):
@@ -243,6 +365,69 @@ def screen_diff(got, want, w=128, h=64, rows=None, cols=None):
                                else '#' if g[y][x] else '.' for x in range(x0, x1 + 1)))
         text += '\n    ' + '\n    '.join(art)
     return diff, text
+
+
+def _home_title(g):
+    """The home view's title row (rows 0-8 lit from column 0 to 69, the kit name in dark
+    text, column 70 a dark divider before the BPM box), on the Rytm MKII and the A4 MKII."""
+    return (len(g) >= 9 and len(g[0]) > 70 and all(g[y][x] for y in (0, 1, 7, 8) for x in range(70))
+            and not any(g[y][70] for y in range(9)))
+
+
+def _spinner(g):
+    """The busy spinner in the home title row: dark pixels in columns 63-68, rows 2-6, with
+    the title's lit background on both sides (columns 61-62 and 69), so kit-name text running
+    into the spot does not count."""
+    if not _home_title(g):
+        return False
+    rows = range(2, 7)
+    return (any(not g[y][x] for y in rows for x in range(63, 69))
+            and all(g[y][x] for y in rows for x in (61, 62, 69)))
+
+
+def _striped_bar(g):
+    """A progress bar of moving diagonal stripes (INITIALIZING PROJECT, WAIT): a lit top and
+    bottom border, and between them five rows of 3 lit, 3 dark, each row one column to the
+    right of the row above. -> its (row, first column, last column), or None."""
+    h, w = len(g), len(g[0]) if g else 0
+    for y in range(h - 6):
+        row, x = g[y], 0
+        while x < w:
+            if not row[x]:
+                x += 1
+                continue
+            x0 = x
+            while x < w and row[x]:
+                x += 1
+            x1 = x - 1
+            if x1 - x0 < 30 or not all(g[y + 6][i] for i in range(x0, x1 + 1)):
+                continue
+            a, b = x0 + 4, x1 - 10          # inside the end caps, room for one period and the shift
+            inner = range(y + 1, y + 6)
+            # each row: 3 of every 6 lit, in one run (two edges in 6 columns, not a dither),
+            # repeating every 6 columns, and one column further right on the next row
+            if (all(sum(g[r][a:a + 6]) == 3 for r in inner)
+                    and all(sum(g[r][i] != g[r][i + 1] for i in range(a, a + 6)) == 2 for r in inner)
+                    and all(g[r][i] == g[r][i + 6] for r in inner for i in range(a, b))
+                    and all(g[r + 1][i + 1] == g[r][i] for r in inner[:-1] for i in range(a, b))):
+                return y, x0, x1
+    return None
+
+
+def screen_busy(screen):
+    """What shows the unit busy on a Screen: 'spinner' (the home title row's busy icon,
+    shown while a background job such as a project load or save runs; the Rytm MKII and the
+    A4 MKII draw the same one), 'loading box' (a striped bar: INITIALIZING PROJECT, WAIT,
+    LOADING '...', OVERBRIDGE SYNC, ERASING FLASH), or None. A unit loads in seconds where
+    the emulator loads at once, so a check made too early sees these."""
+    if screen is None:
+        return None
+    g = screen.rows()
+    if _spinner(g):
+        return 'spinner'
+    if _striped_bar(g):
+        return 'loading box'
+    return None
 
 
 def ours(m):
@@ -287,6 +472,11 @@ class Session:
         self.record_refs = False         # expect-screen saves the screen as the reference
         self._keys = None
         self._device = None
+        self.port_gone = None            # why the port was given up after a tap-noreply (port_lost)
+        self.upload = None               # the drive-put running in the background (driveput.Upload)
+        self.readloop = None             # the telos-read-loop running in the background (telosread.Loop)
+        self.step_end = None             # when the last step ended (time.monotonic)
+        self.screen_waits = []           # each expect-screen match: (ref, ms waited, ms since the step before)
 
     def device(self):
         """This unit's SysEx device byte (from RPC Ping on its USB port, once)."""
@@ -305,9 +495,132 @@ class Session:
         return self._keys
 
     def close(self):
+        self.end_upload()
+        self.end_readloop()
+        if self.port_gone:
+            return                       # nothing more goes to a port that was given up
         if self._keys is not None:
             self._keys.cancel()
             self._keys = None
+
+    def end_upload(self, wait=3.0):
+        """A drive-put still running when the steps end: stopped before its next block, and
+        reported; the port is then the plan's alone again."""
+        up, self.upload = self.upload, None
+        if up is None:
+            return
+        if up.is_alive():
+            up.stopping.set()
+            up.join(wait)
+        self.port.share(False)
+        say('  %s (at the end of the steps)' % up.line())
+
+    def end_readloop(self):
+        """A telos-read-loop still running when the steps end (a failed step, or no stop step):
+        stopped and reported, not judged; the port is then the plan's alone again."""
+        lp, self.readloop = self.readloop, None
+        if lp is None:
+            return
+        lp.stop()
+        self.port.share(False)
+        say('  %s (stopped at the end of the steps, not judged)' % lp.line())
+
+    def telos_read_loop(self, a):
+        """telos-read-loop NAME [every=MS]: whole TELOS READs of NAME in the background."""
+        import telosread
+        opts = dict(w.split('=', 1) for w in a if '=' in w)
+        a = [w for w in a if '=' not in w]
+        if len(a) != 1 or set(opts) - {'every'}:
+            raise ValueError('telos-read-loop NAME [every=MS]')
+        if self.readloop is not None:
+            raise ValueError('telos-read-loop: one at a time (telos-read-loop-stop ends the one before)')
+        if self.upload is not None:
+            raise ValueError('telos-read-loop: a drive-put runs; drive-put-wait first')
+        if self.port_gone:
+            raise ValueError('telos-read-loop: the port was given up (%s)' % self.port_gone)
+        every = int(opts.get('every', '200'), 0) / 1000.0
+        if not 0 <= every <= 10:
+            raise ValueError('telos-read-loop every=MS: 0..10000')
+        lp = telosread.Loop(self.port, a[0], every=every)
+        self.port.share(True)
+        self.readloop = lp
+        lp.start()
+        say('  telos-read-loop %s: whole READs %d ms apart, in the background' % (a[0], int(every * 1000)))
+
+    def telos_read_loop_stop(self, a):
+        """telos-read-loop-stop [min=N] [max-gap=S]: stop the loop, report it and judge it."""
+        opts = dict(w.split('=', 1) for w in a if '=' in w)
+        if [w for w in a if '=' not in w] or set(opts) - {'min', 'max-gap'}:
+            raise ValueError('telos-read-loop-stop [min=N] [max-gap=S]')
+        least = int(opts.get('min', '1'), 0)
+        gap = float(opts['max-gap']) if 'max-gap' in opts else None
+        if least < 1:
+            raise ValueError('telos-read-loop-stop min=N: N at least 1')
+        lp, self.readloop = self.readloop, None
+        if lp is None:
+            raise ValueError('telos-read-loop-stop: no telos-read-loop is running')
+        lp.stop()
+        self.port.share(False)
+        say('  ' + lp.line())
+        why = lp.verdict(least, gap)
+        if why:
+            raise AssertionError('telos-read-loop %s: %s' % (lp.name, why))
+
+    def port_lost(self, err):
+        """After the key that stops the unit, the MIDI driver failed (e.g. Windows'
+        "midiOutLongMsg failed: 1", an OSError from winmidi) or a winmm call hung: the port is
+        given up. The key session is dropped unsent, later try steps send nothing, and the port's
+        handles go to the process's end (winmidi's abandon), so closing waits on nothing."""
+        if self.port_gone:
+            return
+        self.port_gone = '%s: %s' % (type(err).__name__, err)
+        self._keys = None
+        abandon = getattr(self.port.port, 'abandon', None)
+        if abandon is not None:
+            abandon(self.port_gone)
+        say('  the USB MIDI port is given up (%s): later steps send nothing to it' % self.port_gone)
+
+    def reopen(self, seconds=30.0):
+        """`reopen [SECONDS]`: after a restart the unit leaves USB and comes back, and Windows'
+        handles to its old port then fail (hardware A4 2026-12-03, run r-f4be47: "midiOutLongMsg
+        failed: 64" on the ping after a LOAD PROJECT MODS YES restart). The old port is given up,
+        the unit's port opened again by the name it was opened with (retried while it is away),
+        and pinged until it answers, up to SECONDS. A port without opened_as (the emulator's TCP
+        port, which a restart does not break) is kept: there only the ping loop runs."""
+        self.end_upload()
+        old = self.port.port
+        how = getattr(old, 'opened_as', None)
+        end = time.monotonic() + seconds
+        cur, opens, last = old, 0, None
+        if how is not None:
+            abandon = getattr(old, 'abandon', None)
+            if abandon is not None:
+                abandon('reopen: the unit restarted')
+            cur = None
+        while True:
+            try:
+                if cur is None:
+                    cur = open_port(how['name'], short=how['short'], realtime=how['realtime'])
+                    opens += 1
+                    self.port.port = cur
+                pid, name = self.rpc.ping()
+                break
+            except TimeoutError as e:        # the port is there, the unit not answering yet
+                last = e
+            except OSError as e:             # away, or a handle that failed: open it again
+                last = e
+                if how is not None and cur is not None:
+                    cur.abandon('reopen: %s' % e)
+                    cur = None
+            if time.monotonic() >= end:
+                raise TimeoutError('reopen: no answer within %g s (%s: %s)'
+                                   % (seconds, type(last).__name__, last))
+            time.sleep(0.25)
+        self._keys = None                    # the unit's key session ended with the restart
+        self._device = None
+        self.port_gone = None
+        say('  reopen: port opened %d time(s); ping: product 0x%02X %r, OS %s'
+            % (opens, pid, name, self.rpc.version()))
 
     def path(self, name):
         return name if os.path.isabs(name) else os.path.join(self.out, name)
@@ -371,8 +684,18 @@ class Session:
         else:
             raise ValueError('at CH VAL or at CH NOTE VAL')
 
+    def program(self, ch, prog, tap=None):
+        """pc CH PROG: a program change (two bytes)."""
+        (tap or self.port).send_short(0xC0 | channel(ch), data7(prog))
+
+    def spp(self, beats, tap=None):
+        """spp BEATS: a Song Position Pointer, F2 lsb msb (BEATS in MIDI beats, 16th notes)."""
+        if not 0 <= beats <= 16383:
+            raise ValueError('spp BEATS: 0..16383, not %d' % beats)
+        (tap or self.port).send_short(0xF2, beats & 0x7F, (beats >> 7) & 0x7F)
+
     def short_leg(self, a):
-        """A cc/nrpn/note/bend/at step's words -> (its Tap, the numbers). A trailing din
+        """A cc/nrpn/note/bend/at/pc step's words -> (its Tap, the numbers). A trailing din
         sends into the unit's DIN MIDI input (--din) instead of USB."""
         if a and a[-1].lower() == 'din':
             if self.din is None:
@@ -380,10 +703,96 @@ class Session:
             return self.din, [int(x, 0) for x in a[:-1]]
         return self.port, [int(x, 0) for x in a]
 
+    def drive_put(self, a):
+        """drive-put WAV PATH [gap=MS]: start uploading WAV (16-bit, 48 kHz) to the +Drive file
+        PATH in the background, over this port, MS apart between blocks (default 50); the next
+        steps run meanwhile. The write policy's check_sample_path is asked first."""
+        import driveput
+        opts = dict(w.split('=', 1) for w in a if '=' in w)
+        a = [w for w in a if '=' not in w]
+        if len(a) != 2 or set(opts) - {'gap'}:
+            raise ValueError('drive-put WAV PATH [gap=MS]')
+        if self.upload is not None:
+            raise ValueError('drive-put: one upload at a time (drive-put-wait ends the one before)')
+        if self.port_gone:
+            raise ValueError('drive-put: the port was given up (%s)' % self.port_gone)
+        driveput.check_path(a[1])
+        body = driveput.body_of(self.path(a[0]))
+        gap = int(opts.get('gap', '50'), 0) / 1000.0
+        up = driveput.Upload(self.port, body, a[1], gap=gap)
+        self.port.share(True)
+        self.upload = up
+        up.start()
+        say('  drive-put %s: %d bytes in %d blocks, %d ms apart, in the background'
+            % (a[1], len(body), up.blocks, int(gap * 1000)))
+
+    def drive_put_wait(self, a):
+        """drive-put-wait S [completed|cut|error|any]: wait up to S seconds for the drive-put
+        to end and report its outcome; fail unless it is the one named (default completed).
+        Still running after S: cut short (stopped before its next block); that fails unless
+        cut or any was named."""
+        import driveput
+        if not 1 <= len(a) <= 2:
+            raise ValueError('drive-put-wait S [completed|cut|error|any]')
+        want = a[1].lower() if len(a) > 1 else 'completed'
+        if want not in driveput.OUTCOMES + ('any',):
+            raise ValueError('drive-put-wait: the outcome is completed, cut, error or any')
+        up = self.upload
+        if up is None:
+            raise ValueError('drive-put-wait: no drive-put is running')
+        up.join(float(a[0]))
+        if up.is_alive():
+            up.stopping.set()
+            up.join(max(up.timeout, 3.0) + 1)
+            if up.is_alive() or not up.outcome:
+                up.outcome, up.why = 'cut', up.why or 'still running after %s s' % a[0]
+        self.upload = None
+        self.port.share(False)
+        say('  ' + up.line())
+        if want != 'any' and up.outcome != want:
+            raise AssertionError('drive-put ended %s, not %s (%s)' % (up.outcome, want, up.why or 'no reason'))
+
     def key_steps(self, text):
         play_sequence(self.keys, key_sequence(text))
 
+    def tap_noreply(self, key, ms=None):
+        """tap-noreply KEY [MS]: a tap the unit may never answer (a key that stops the firmware).
+        The tap is one request (the firmware presses and lets go itself), so a unit that takes it
+        holds nothing afterwards. No answer is expected, not a failure: a cancel is then tried
+        (so no key stays held if the unit still answers), and the key session is given up, so
+        closing the session does not wait on a unit that no longer answers."""
+        if self.port_gone:
+            raise RuntimeError('tap-noreply %s: the port was given up (%s)' % (key, self.port_gone))
+        try:
+            self.keys.tap(key, ms)
+        except TimeoutError as e:
+            say('  tap-noreply %s: no answer (expected): %s' % (key, e))
+            keys, self._keys = self._keys, None
+            if keys is not None:
+                try:
+                    keys.cancel()
+                    say('  tap-noreply: key session cancelled, no key held')
+                except (TimeoutError, ValueError, RuntimeError) as e:
+                    say('  tap-noreply: key session not cancelled (no answer): %s' % e)
+                except OSError as e:     # the driver failed on the cancel (see below)
+                    say('  tap-noreply: key session not cancelled (MIDI driver error): %s' % e)
+                    self.port_lost(e)
+            return
+        except OSError as e:
+            # A MIDI driver error after the key (T290: "midiOutLongMsg failed: 1" on the unit,
+            # then midiOutClose hung) or a hung winmm call (midiwatch.Stuck): no answer as well.
+            say('  tap-noreply %s: no answer (expected; MIDI driver error): %s' % (key, e))
+            self.port_lost(e)
+            return
+        say('  tap-noreply %s: the unit answered (the tap completed)' % key)
+
     def step(self, line):
+        try:
+            self._step(line)
+        finally:
+            self.step_end = time.monotonic()    # expect-screen times its wait from here too
+
+    def _step(self, line):
         words = shlex.split(line, comments=True)
         if not words:
             return
@@ -391,6 +800,34 @@ class Session:
         num = lambda s: int(s, 0)
         if op == 'tap':
             self.keys.tap(a[0], num(a[1]) if len(a) > 1 else None)
+        elif op == 'tap-noreply':
+            if not 1 <= len(a) <= 2:
+                raise ValueError('tap-noreply KEY [MS]')
+            self.tap_noreply(a[0], num(a[1]) if len(a) > 1 else None)
+        elif op == 'try':
+            if not a:
+                raise ValueError('try STEP...: a readout step (%s)' % ', '.join(TRY_OPS))
+            if a[0].lower() not in TRY_OPS:
+                raise ValueError('try %s: try runs a readout step only (%s)' % (a[0], ', '.join(TRY_OPS)))
+            if self.port_gone:
+                say('  try: no answer: %s (not sent: the port was given up: %s)'
+                    % (shlex.join(a), self.port_gone))
+                return
+            try:
+                self.step(shlex.join(a))
+            except TimeoutError as e:
+                say('  try: no answer: %s (%s)' % (shlex.join(a), e))
+            except OSError as e:         # a MIDI driver error or a hung call: the same, and the port goes
+                say('  try: no answer: %s (MIDI driver error: %s)' % (shlex.join(a), e))
+                self.port_lost(e)
+        elif op == 'drive-put':
+            self.drive_put(a)
+        elif op == 'drive-put-wait':
+            self.drive_put_wait(a)
+        elif op == 'telos-read-loop':
+            self.telos_read_loop(a)
+        elif op == 'telos-read-loop-stop':
+            self.telos_read_loop_stop(a)
         elif op == 'hold':
             self.keys.press(a[0], num(a[1]) if len(a) > 1 else None)
         elif op == 'release':
@@ -450,8 +887,21 @@ class Session:
             # else-tap=KEY [tries=N] (default 1): when the screen does not match (after the retries), tap
             # KEY, wait 0.8 s and check again, at most N times; then fail as usual. For a page key that
             # reopens a remembered subpage and toggles while on it (the Rytm's TRIG: page 1 / EUCLIDEAN).
+            # load-wait=S (default LOAD_WAIT_S, 0 = off): when the time is up, the screen still
+            # differs and shows the unit busy (screen_busy: the title row's spinner, a box with a
+            # striped bar) while the reference does not, keep polling for up to S seconds more;
+            # once the unit is no longer busy the check gets its own wait again (within S), for a
+            # screen still being drawn. It only ever waits longer: the comparison is unchanged.
+            # A screenshot the unit does not answer counts as no picture yet until the time is up.
             settle = 'settle' in a[1:]
             a = [w for w in a if w != 'settle']
+            given = [w for w in a[1:] if w.startswith('load-wait=')]
+            a = [w for w in a if not w.startswith('load-wait=')]
+            try:
+                load_wait = float(given[0][10:]) if given else LOAD_WAIT_S
+                assert 0 <= load_wait <= 600
+            except (ValueError, AssertionError):
+                raise ValueError('load-wait=S with 0 <= S <= 600, not %r' % given[0])
             else_tap = [w[9:] for w in a[1:] if w.startswith('else-tap=')]
             tries = [w[6:] for w in a[1:] if w.startswith('tries=')]
             if tries and not else_tap:
@@ -473,8 +923,13 @@ class Session:
             span, cspan = limits.get('rows'), limits.get('cols')
             ref = a[0] if a[0].endswith('.bin') else a[0] + '.bin'
             refpath = os.path.join(self.refs, ref) if self.refs and not os.path.isabs(ref) else self.path(ref)
-            got = self.rpc.screenshot()
+            # Wait time: from this step's start (and from the end of the step before, such as
+            # the YES tap that starts a save) to the request of the first screenshot that
+            # matched; screens are polled about every 0.2 s plus one screenshot's round trip.
+            t0, before = time.monotonic(), getattr(self, 'step_end', None)
+            asked = [t0]
             if self.record_refs:
+                got = self.rpc.screenshot()
                 os.makedirs(os.path.dirname(refpath) or '.', exist_ok=True)
                 with open(refpath, 'wb') as fh:
                     fh.write(got.pixels)
@@ -487,30 +942,92 @@ class Session:
             wait_s = float(a[1]) if len(a) > 1 else 0
 
             def same(g):
+                if g is None:                # no picture: the unit did not answer the read
+                    return False
                 return g.pixels == want if span is None and cspan is None else not screen_diff(
                     g.pixels, want, g.w, g.h, span, cspan)[0]
 
+            shown, missed = [None], [0, None]   # the last picture the unit sent; reads unanswered, the last error
+
+            def shoot():
+                asked[0] = time.monotonic()
+                try:
+                    shown[0] = self.rpc.screenshot()
+                except TimeoutError as e:    # no picture yet: polled again while time is left
+                    missed[:] = [missed[0] + 1, e]
+                    say('  no answer to a screenshot (%s): no picture yet' % e)
+                    return None
+                return shown[0]
+
+            ref_busy = []                    # whether the reference itself shows the unit busy
+
+            def busy(g):
+                if g is None or not load_wait:
+                    return None
+                if not ref_busy:
+                    ref_busy.append(screen_busy(elkrpc.Screen(g.w, g.h, want)) if len(want) == len(g.pixels)
+                                    else 'unknown size')
+                return None if ref_busy[0] else screen_busy(g)
+
+            matched = [None]                 # request time of the first shot of the match that held
+            grace = max(wait_s, LOAD_GRACE_S)   # after the last busy picture: time to finish drawing
+
             def poll(got, end):
+                due, hard, load = end, end + load_wait, [None, None]   # load: busy since, what showed it
+
+                def check(got):
+                    nonlocal end
+                    kind = busy(got)
+                    if kind:
+                        now = time.monotonic()
+                        if load[0] is None:
+                            load[:] = [now, kind]
+                        end = max(end, min(hard, now + grace))
+
+                def done(got):
+                    over = time.monotonic() - due
+                    if load[0] is not None and over > 0:
+                        waits = self.__dict__.setdefault('load_waits', [])
+                        waits.append((ref, load[1], round(over * 1000)))
+                        say('  %s: waited %d ms past its %g s for a load (%s showed)%s'
+                            % (ref, over * 1000, wait_s, load[1],
+                               '' if same(got) else '; the load wait ran out' if
+                               time.monotonic() >= hard else ''))
+                    return got
+                check(got)
                 while True:
                     while not same(got) and time.monotonic() < end:
                         time.sleep(0.2)
-                        got = self.rpc.screenshot()
-                    if not settle or not same(got):
-                        return got
+                        got = shoot()
+                        check(got)
+                    if not same(got):
+                        return done(got)
+                    matched[0] = asked[0]
+                    if not settle:
+                        return done(got)
                     time.sleep(0.4)
-                    got = self.rpc.screenshot()
+                    got = shoot()
+                    check(got)
                     if same(got) or time.monotonic() >= end:
-                        return got
-            got = poll(got, time.monotonic() + wait_s)
+                        return done(got)
+            got = poll(shoot(), time.monotonic() + wait_s)
             for k in range(tries if else_tap else 0):
-                if same(got):
+                if same(got) or got is None:     # no tap into a unit that did not answer the read
                     break
                 say('  not %s yet: tap %s (%d of %d)' % (ref, else_tap[0], k + 1, tries))
                 self.keys.tap(else_tap[0], None)
                 time.sleep(0.8)
-                got = poll(self.rpc.screenshot(), time.monotonic() + wait_s)
+                got = poll(shoot(), time.monotonic() + wait_s)
+            if not same(got) and shown[0] is None:
+                raise missed[1]              # no picture came at all: the read's own timeout
+            if not same(got) and same(shown[0]):
+                raise AssertionError('screen matched %s, but the read to confirm it (settle) went '
+                                     'unanswered' % ref)
             if not same(got):
+                got = shown[0]               # the last picture the unit sent
                 diff, text = screen_diff(got.pixels, want, got.w, got.h, span, cspan)
+                if missed[0]:
+                    text += ' (%d screenshot%s went unanswered)' % (missed[0], '' if missed[0] == 1 else 's')
                 stem = self.path(os.path.splitext(os.path.basename(ref))[0])
                 with open(stem + '-got.png', 'wb') as fh:
                     fh.write(got.png(4))
@@ -518,13 +1035,20 @@ class Session:
                     fh.write(diff_png(got.w, got.h, diff))
                 raise AssertionError('screen differs from %s: %s (saved %s-got.png, -diff.png)'
                                      % (ref, text, os.path.basename(stem)))
-        elif op in ('cc', 'nrpn', 'note', 'bend', 'at'):
+            ms = round((matched[0] - t0) * 1000)
+            since = round((matched[0] - before) * 1000) if before is not None else None
+            self.__dict__.setdefault('screen_waits', []).append((ref, ms, since))
+            say('  matched %s after %d ms%s' % (ref, ms, '' if since is None else
+                                                ' (%d ms after the step before ended)' % since))
+        elif op in ('cc', 'nrpn', 'note', 'bend', 'at', 'pc'):
             tap, n = self.short_leg(a)
-            want = {'cc': (3,), 'nrpn': (4,), 'note': (3, 4), 'bend': (2,), 'at': (2, 3)}[op]
+            want = {'cc': (3,), 'nrpn': (4,), 'note': (3, 4), 'bend': (2,), 'at': (2, 3), 'pc': (2,)}[op]
             if len(n) not in want:
                 raise ValueError('%s: %s numbers, not %d' % (op, ' or '.join(map(str, want)), len(n)))
             {'cc': self.cc, 'nrpn': self.nrpn, 'note': self.note, 'bend': self.bend,
-             'at': self.aftertouch}[op](*n, tap=tap)
+             'at': self.aftertouch, 'pc': self.program}[op](*n, tap=tap)
+        elif op == 'spp':
+            self.spp(spp_beats(a))
         elif op == 'wait':
             time.sleep(float(a[0]))
         elif op == 'key-wait':
@@ -550,6 +1074,37 @@ class Session:
             data = peek(self.diag, num(a[0]), num(a[1]))
             with open(self.path(a[2]), 'wb') as fh:
                 fh.write(data)
+        elif op == 'peek-set':
+            if len(a) < 2:
+                raise ValueError('peek-set FILE ITEM...')
+            items = [peekset.parse_item(w) for w in a[1:]]
+            blob, notes = peekset.run_set(lambda ad, n: peek(self.diag, ad, n), readable, items)
+            with open(self.path(a[0]), 'wb') as fh:
+                fh.write(blob)
+            say('  %s: %d items, %d bytes' % (a[0], len(items), len(blob)))
+            for n in notes:
+                say('  ' + n)
+        elif op == 'peek-grown':
+            if len(a) != 6:
+                raise ValueError('peek-grown FILE A B C BASEPTR MAXBYTES')
+            snaps = []
+            for f in a[1:4]:
+                with open(self.path(f), 'rb') as fh:
+                    r = peekset.records(fh.read())
+                if len(r) != 1 or not r[0][3]:
+                    raise ValueError('peek-grown: %s is not a one-item peek-set file' % f)
+                snaps.append(r[0][3])
+            base, = struct.unpack('>I', peek(self.diag, num(a[4]), 4))
+            maxbytes = num(a[5])
+            if not 0 < maxbytes <= 1 << 20:
+                raise ValueError('peek-grown: MAXBYTES 1..1048576')
+            blob, notes, count = peekset.run_grown(lambda ad, n: peek(self.diag, ad, n), readable,
+                                                   snaps[0], snaps[1], snaps[2], base, maxbytes)
+            with open(self.path(a[0]), 'wb') as fh:
+                fh.write(blob)
+            say('  %s: %d blocks grown, %d bytes read (unit 0 at 0x%08x)' % (a[0], count, len(blob), base))
+            for n in notes:
+                say('  ' + n)
         elif op == 'send':
             tap, a = self.leg(a, 1)
             msgs = load_syx(self.path(a[0]))
@@ -562,7 +1117,8 @@ class Session:
             # capture FILE S [any|none] [din]: the replies to a send, or the silence, as evidence
             tap, a = self.leg(a, 2)
             matchers = [m for m in map(shortmsg.parse_matcher, a[2:]) if m]
-            short = bool(matchers) or any(w.lower() == 'short' for w in a[2:])
+            short = bool(matchers) or any(w.lower() == 'short' or w.lower().startswith('realtime')
+                                          for w in a[2:])
             if short:
                 self.capture_short(tap, a, matchers)
                 return
@@ -583,6 +1139,10 @@ class Session:
             if want == 'none' and got:
                 raise AssertionError('%d SysEx message(s) came back (saved in %s)'
                                      % (len(got), os.path.basename(a[0])))
+        elif op == 'reopen':
+            if len(a) > 1:
+                raise ValueError('reopen [SECONDS]')
+            self.reopen(float(a[0]) if a else 30.0)
         elif op == 'ping':
             pid, name = self.rpc.ping()
             say('  ping: product 0x%02X %r, OS %s' % (pid, name, self.rpc.version()))
@@ -647,14 +1207,19 @@ class Session:
     def capture_short(self, tap, a, matchers):
         """capture FILE S [any|none] short [nrpn=..] [cc=..]: the short messages since the last
         send (or this step), saved as text, then the checks."""
-        rest = [w for w in a[2:] if w.lower() != 'short' and not shortmsg.parse_matcher(w)]
+        rt = shortmsg.realtime_mode(a[2:], matchers)
+        rest = [w for w in a[2:] if w.lower() != 'short' and not w.lower().startswith('realtime')
+                and not shortmsg.parse_matcher(w)]
         want = rest[0].lower() if rest else None
         if want not in (None, 'any', 'none') or len(rest) > 1:
-            raise ValueError('capture FILE S [any|none] short [nrpn=CH:MSB:LSB[:VAL]] '
-                             '[cc=CH:NUM[:VAL]] [din]')
+            raise ValueError('capture FILE S [any|none] short [realtime[=noclock]] [nrpn=CH:MSB:LSB[:VAL]] '
+                             '[cc=CH:NUM[:VAL]] [rt=XX] [din]')
         if not tap.short:
             raise ValueError('capture ... short: this port was opened without short messages '
                              '(analogrun opens it so when a step has short, nrpn= or cc=)')
+        if rt and not getattr(tap.port, 'keeps_realtime', False):
+            raise ValueError('capture ... realtime: this port was opened without real-time bytes '
+                             '(analogrun opens it so when a step has realtime or rt=)')
         start = time.monotonic()
         if tap.since_short is None:
             tap.listen_short()
@@ -662,12 +1227,17 @@ class Session:
         while time.monotonic() < end:
             tap.receive(min(0.05, max(end - time.monotonic(), 0)))
         got, tap.since_short = tap.since_short, []    # the next capture keeps only what comes after
+        got = shortmsg.filter_realtime(got, rt)       # only the real-time bytes this step asked for
         msgs = [m for _, m in got]
         with open(self.path(a[0]), 'w', encoding='utf-8') as fh:
             fh.write(shortmsg.text(got, start))
         found = shortmsg.nrpns(msgs)
-        say('  captured %d short messages, %d NRPN values%s' % (
-            len(msgs), len(found), ' over DIN' if tap is self.din else ''))
+        rts = [m[0] for m in msgs if len(m) == 1 and m[0] >= 0xF8]
+        say('  captured %d short messages, %d NRPN values%s%s' % (
+            len(msgs), len(found),
+            ', real time: %s' % (', '.join('%s x%d' % (shortmsg.REALTIME[b], rts.count(b))
+                                           for b in sorted(set(rts))) or 'none') if rt else '',
+            ' over DIN' if tap is self.din else ''))
         if want == 'any' and not msgs:
             raise AssertionError('no short message came within %s s' % a[1])
         if want == 'none' and msgs:
@@ -676,9 +1246,12 @@ class Session:
         missing = [m for m in matchers if not shortmsg.matches(m, msgs)]
         if missing:
             seen = sorted({'%d:%d:%d' % f[:3] for f in found})
-            raise AssertionError('no %s came within %s s (NRPNs seen: %s; saved in %s)' % (
-                ', '.join('%s=%s' % (k, ':'.join(map(str, n))) for k, n in missing), a[1],
-                ', '.join(seen) or 'none', os.path.basename(a[0])))
+            raise AssertionError('no %s came within %s s (NRPNs seen: %s%s; saved in %s)' % (
+                ', '.join('rt=%02X' % n[0] if k == 'rt' else '%s=%s' % (k, ':'.join(map(str, n)))
+                          for k, n in missing), a[1],
+                ', '.join(seen) or 'none',
+                '; real time seen: %s' % (' '.join('%02X' % b for b in sorted(set(rts))) or 'none')
+                if rt else '', os.path.basename(a[0])))
 
     def run(self, text):
         lines = [s for line in text.splitlines() for s in line.split(';')]
@@ -781,13 +1354,16 @@ def diff_png(w, h, diff):
     return elkrpc.Screen(w, h, pixels).png(4)
 
 
-def open_port(name='Analog Rytm', short=False):
+def open_port(name='Analog Rytm', short=False, realtime=False):
     """The unit's (or an interface's) MIDI port; short=True also keeps short messages
-    (notes, CCs, NRPNs) for capture ... short. Without it the port is as it always was."""
+    (notes, CCs, NRPNs) for capture ... short, and realtime=True with it the real-time
+    bytes F8-FF. Without them the port is as it always was."""
     if sys.platform == 'win32':
         from winmidi import Port
     else:
         from midimido import Port
+    if realtime:
+        return Port(name, short=True, realtime=True)
     return Port(name, short=True) if short else Port(name)
 
 
@@ -802,14 +1378,22 @@ def din_port(name, result, opener, short=False):
 
 def wants_short(text):
     """Whether steps text has a capture step that reads short messages."""
+    return _capture_wants(text, lambda x: x == 'short' or x.startswith(('nrpn=', 'cc=', 'rt=', 'realtime')))
+
+
+def wants_realtime(text):
+    """Whether steps text has a capture step that keeps real-time bytes."""
+    return _capture_wants(text, lambda x: x.startswith(('rt=', 'realtime')))
+
+
+def _capture_wants(text, word):
     for line in text.splitlines():
         for part in line.split(';'):
             try:
                 w = shlex.split(part, comments=True)
             except ValueError:
                 continue
-            if w and w[0].lower() == 'capture' and any(
-                    x.lower() == 'short' or x.lower().startswith(('nrpn=', 'cc=')) for x in w[2:]):
+            if w and w[0].lower() == 'capture' and any(word(x.lower()) for x in w[2:]):
                 return True
     return False
 
@@ -891,6 +1475,14 @@ def main(argv=None):
     return rc
 
 
+def active_project(s):
+    """-> (the name of the active project's stored kit 1, what the local write policy says of it, or
+    None without a policy). A read only."""
+    msgs = s.capture(request=s.dump_request(KIT_REQUEST, 0), wait=5.0, quiet=0.5)
+    name = unitdata.kit_name(msgs[0])
+    return name, writepolicy.describe_active(name)
+
+
 def _main(ap, args):
     if args.cmd == 'data' and args.op in ('put', 'roundtrip', 'clear') and not args.yes:
         ap.error('data %s replaces the object on the unit: add --yes' % args.op)
@@ -923,8 +1515,10 @@ def _main(ap, args):
             with open(args.script) as fh:
                 text = fh.read()
     short = bool(text) and wants_short(text)
-    # short messages only when a step asks: else the ports open exactly as before
-    opener = (lambda name: open_port(name, short=True)) if short else open_port
+    realtime = short and wants_realtime(text)
+    # short messages (and real time) only when a step asks: else the ports open exactly as before
+    opener = ((lambda name: open_port(name, short=True, realtime=True)) if realtime else
+              (lambda name: open_port(name, short=True)) if short else open_port)
     port = opener(args.port or 'Analog Rytm')
     try:
         din = din_port(args.din, args.din_probe, opener, short) if args.din else None
@@ -947,9 +1541,7 @@ def _main(ap, args):
             pid, name = s.rpc.ping()
             say('%s (product id 0x%02X), OS %s' % (name, pid, s.rpc.version()))
         elif args.cmd == 'active':
-            msgs = s.capture(request=s.dump_request(KIT_REQUEST, 0), wait=5.0, quiet=0.5)
-            name = unitdata.kit_name(msgs[0])
-            note = writepolicy.describe_active(name)
+            name, note = active_project(s)
             say('active project: kit 1 is %r%s' % (name, ' (%s)' % note if note else ''))
         elif args.cmd == 'dump-capture':
             msgs = s.capture(args.keys, request, args.wait, args.quiet)

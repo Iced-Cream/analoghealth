@@ -21,6 +21,8 @@ list of analogrun steps (see analogrun.py) or audio steps:
     flash = builds/X.syx          # flash this OS first (optional)
     elkflash = C:/path/to/elkflash             # the elkflash checkout
     emulator-run = runs/x-emu-...  # hardware flash: a passing emulator run of this plan
+    flash-os = URB1                # the OS version the unit must report after the flash (optional:
+                                   # else X.syx.json's version, or OSn.nn in a stock file's name)
     include = smoke.txt           # another plan's settings and steps; this file's settings win
     audio-tools = C:/path/to/usb-audio         # asio_tone.py, asio_rec.py, audiocheck.py
     audio-python = py -3.14
@@ -38,12 +40,23 @@ list of analogrun steps (see analogrun.py) or audio steps:
 
 A step whose name ends in "(hardware)" (audio over ASIO, say) is skipped in an
 emulator run. Steps run in order and stop at the first failure (the rest are
-skipped). A `wait N` straight before an `expect-screen` is folded into the check, which then
+skipped). Steps whose name starts with "on fail" (`[on fail: hang readout]`)
+come last and run only after a failure, at once: read-only steps (dump,
+peek-set, stats, ping, shot, wait, say, and `try` before a readout) that record the unit's state while it
+is as the failure left it. Each of their lines runs even when an earlier one
+fails; they never change the verdict (result `readout`), and are skipped when
+nothing failed.
+A `wait N` straight before an `expect-screen` is folded into the check, which then
 polls for up to N plus its own seconds and passes once the screen matches and holds (not
 while recording references).
 Everything goes to a run folder (log.txt, screenshots, recordings,
 summary.json); the command prints one line per step and the first failure's
-detail. A hardware flash needs `emulator-run`: a passing emulator run of the
+detail. Each expect-screen match is timed (ms from its start, and from the end of
+the step before): in log.txt and in summary.json's `screen_waits`. A failed run's
+summary.json has `failure`, its failure type (type, flash outcome, whether the failing
+call sent anything, who acts first), when elkbench runs it (ELKBENCH_FAILTYPES names
+elkbench's failtypes.py; a run without it has no `failure`), and `flash_ran` once the
+flasher was started. A hardware flash needs `emulator-run`: a passing emulator run of the
 same plan with the same OS file (sha256), so a build reaches a unit only
 after it has passed in the emulator.
 
@@ -54,6 +67,14 @@ reflash and no port opened; the person reads the screen and power cycles the uni
 `elkflash usb-cycle` watches it on USB; then `elkflash wait`, a shot, and stats twice 30 s
 apart when the plan reads stats; then the plan's steps. A power cycle not seen on USB
 fails the flash and keeps the claim (the unit stays marked as stalled in elklock).
+
+Sections named `[independent NAME]`, `[always NAME]` and `[recover NAME]` (Rytm and A4) are a check whose
+failure does not stop the run, cleanup that runs at the end however it went, and written steps for a
+handover: runsections.py says when each runs. A run whose only failures are independent sections ends
+with exit 21; it is a FAIL like any other.
+
+With ANALOGRUN_HANDOVER_FILE set (elkbench), a Rytm or A4 plan pauses at an unexpected state instead
+of ending: runpause.py. Without it nothing changes.
 
 A Digitone plan (unit = digitone) runs its steps through digihealth's digirun.py
 instead of analogrun.py (no send or save-* steps there). The two share module
@@ -72,6 +93,9 @@ import subprocess
 import sys
 import time
 
+import runpause
+import runsections
+
 KEY = re.compile(r'^([a-z][a-z0-9-]*)\s*=\s*(.*)$')
 # elkflash's exit code when the unit hung on its restart after the commit (on USB, never left it,
 # the new OS written; stock A4 1.56 does this). A plan's flash then takes the stall branch: no
@@ -80,11 +104,18 @@ KEY = re.compile(r'^([a-z][a-z0-9-]*)\s*=\s*(.*)$')
 STALL_EXIT = 5
 STALL_SEEN_WAIT = 90           # s after the person's "done" for usb-cycle to see the unit back
 STALL_WATCH_LIMIT = 4 * 3600   # s usb-cycle watches at most
+# 'SHA256 WHY': the plan's OS file is on the unit already, proven by the program that starts the run
+# (elkbench, after a flash whose restart came late). The flash step then sends nothing.
+FLASH_DONE_ENV = 'ANALOGRUN_FLASH_DONE'
 STALL_STATS_GAP = 30           # s between the readback's two stats reads (analoghealth builds)
 STALL_HAND = ('the %s stalled on its restart after the flash: the new OS is written, and nothing can read it '
               'over MIDI now. First read its screen by eye and note what it shows (expected: SUCCESS! '
               'REBOOTING) and the time. Then power cycle it by hand: switch it off, wait 10 s, switch it on, '
               'and let it boot to its start screen. Nothing is reflashed')
+
+
+FAIL_ON_PURPOSE = 1            # ... and runsections.ON_PURPOSE_ENV, in the emulator
+PLAN_SECTIONS = 1              # this runner knows independent, always and recover sections (elkbench asks)
 
 
 class FlashStalled(RuntimeError):
@@ -95,25 +126,33 @@ DIGI_UNITS = ('digitone',)               # units whose steps run through digirun
 
 def uses_din(steps):
     """Whether any step ends in din (analogrun's DIN legs: send, capture, cc, nrpn, note,
-    bend, at)."""
+    bend, at, pc)."""
     for _, lines in steps:
         for l in lines:
             w = shlex.split(l, comments=True)
             if w and w[-1].lower() == 'din' and (
                     w[0].lower() == 'send' and len(w) > 2 or
                     w[0].lower() == 'capture' and len(w) > 3 or
-                    w[0].lower() in ('cc', 'nrpn', 'note', 'bend', 'at') and len(w) > 3):
+                    w[0].lower() in ('cc', 'nrpn', 'note', 'bend', 'at', 'pc') and len(w) > 3):
                 return True
     return False
 
 
 def uses_short(steps):
-    """Whether any capture step reads short messages (short, nrpn=, cc=)."""
+    """Whether any capture step reads short messages (short, nrpn=, cc=, rt=, realtime)."""
+    return _capture_uses(steps, lambda x: x == 'short' or x.startswith(('nrpn=', 'cc=', 'rt=', 'realtime')))
+
+
+def uses_realtime(steps):
+    """Whether any capture step keeps real-time bytes (realtime[=noclock], rt=)."""
+    return _capture_uses(steps, lambda x: x.startswith(('rt=', 'realtime')))
+
+
+def _capture_uses(steps, word):
     for _, lines in steps:
         for l in lines:
             w = shlex.split(l, comments=True)
-            if w and w[0].lower() == 'capture' and any(
-                    x.lower() == 'short' or x.lower().startswith(('nrpn=', 'cc=')) for x in w[2:]):
+            if w and w[0].lower() == 'capture' and any(word(x.lower()) for x in w[2:]):
                 return True
     return False
 
@@ -126,6 +165,31 @@ def is_plan(path):
     except OSError:
         return False
     return any(l.startswith('[') and l.endswith(']') or re.match(r'include\s*=', l) for l in lines)
+
+
+ON_FAIL = re.compile(r'^on fail\b', re.I)
+READOUT_OPS = ('dump', 'peek-set', 'stats', 'ping', 'shot', 'wait', 'say', 'try')
+
+
+def on_fail(name):
+    """An [on fail ...] section: run only after a failure, read-only."""
+    return bool(ON_FAIL.match(name))
+
+
+def check_on_fail(path, steps):
+    """[on fail] sections come after every other section and hold read-only steps only."""
+    seen = False
+    for name, lines in steps:
+        if not on_fail(name):
+            if seen:
+                raise ValueError('%s: [%s] comes after an [on fail] section: those come last' % (path, name))
+            continue
+        seen = True
+        for line in lines:
+            w = shlex.split(line, comments=True)
+            if w and w[0].lower() not in READOUT_OPS:
+                raise ValueError('%s: [%s] has %r: an [on fail] section reads only (%s)'
+                                 % (path, name, w[0], ', '.join(READOUT_OPS)))
 
 
 def parse(path):
@@ -154,6 +218,8 @@ def parse(path):
         steps = steps or inc_steps
     if not steps:
         raise ValueError('%s: no [step] sections' % path)
+    check_on_fail(path, steps)
+    runsections.check(path, steps, settings.get('unit', 'rytm'), DIGI_UNITS)
     return settings, steps
 
 
@@ -172,7 +238,7 @@ def merge_wait(line, following):
     if nxt[0][0].lower() != 'expect-screen':
         return None
     e = nxt[0]
-    keep = ('rows=', 'cols=', 'else-tap=', 'tries=')
+    keep = ('rows=', 'cols=', 'else-tap=', 'tries=', 'load-wait=')
     t = [x for x in e[2:] if not x.startswith(keep)]
     try:
         total = float(w[1]) + (float(t[0]) if t else 0)
@@ -188,6 +254,88 @@ def sha256(path):
         for block in iter(lambda: fh.read(1 << 20), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def expected_os(image):
+    """The OS version `image` should report after a flash: the `version` an elekloader build
+    writes beside it (X.syx.json), else the OSn.nn in a stock file's name; None when unknown."""
+    try:
+        with open(image + '.json', encoding='utf-8') as fh:
+            v = json.load(fh).get('version')
+        if v:
+            return str(v)
+    except (OSError, ValueError, AttributeError):
+        pass
+    m = re.search(r'OS[ _-]?(\d+\.\d+)', os.path.basename(image), re.I)
+    return m.group(1) if m else None
+
+
+def check_flash_os(last, want):
+    """elkflash's last line (`back after N s: NAME, OS X`) against the version the flash should
+    leave: a flash whose device comes back on another OS failed (the new OS did not boot, or an
+    emulator refused it and kept the old one). -> the line, with what was checked."""
+    m = re.search(r', OS (\S+)\s*$', last)
+    got = m.group(1) if m else None
+    if not want:
+        return last + ' (OS version not checked: no flash-os, X.syx.json or OSn.nn in the name)'
+    if got != want:
+        raise RuntimeError('flash came back on OS %s, not %s: the flashed OS is not running (%s)'
+                           % (got or '(none reported)', want, last))
+    return last + ' (OS %s as expected)' % want
+
+
+class Link:
+    """A plan's connection to its unit: the port, the DIN port and the step session on them. Closing
+    it lets go of every key; opening it again starts a fresh session (the old one is dead)."""
+
+    def __init__(self, plan, runner):
+        self.plan, self.runner = plan, runner
+        self.port = self.din = self.session = None
+        self.seen = 0                    # the session's screen waits already recorded
+
+    def open(self):
+        plan, runner = self.plan, self.runner
+        # short messages (capture ... short) only when a step asks: else the ports open as before
+        short = uses_short(plan.steps) and hasattr(runner, 'wants_short')
+        # real-time bytes too (capture ... realtime / rt=) only with a runner that has them
+        realtime = short and uses_realtime(plan.steps) and hasattr(runner, 'wants_realtime')
+        opener = ((lambda name: runner.open_port(name, short=True, realtime=True)) if realtime else
+                  (lambda name: runner.open_port(name, short=True)) if short else runner.open_port)
+        self.port = opener(plan.port)
+        try:
+            if plan.din and plan.din_probe and hasattr(runner, 'din_port'):
+                self.din = runner.din_port(plan.din, plan.din_probe, opener, short)
+            elif plan.din and plan.din_probe:
+                raise ValueError('this runner cannot probe DIN interfaces (--din-probe)')
+            else:
+                self.din = opener(plan.din) if plan.din else None
+        except BaseException:
+            self.port.close()
+            self.port = None
+            raise
+        self.session = runner.Session(self.port, plan.run_dir, din=self.din) if self.din \
+            else runner.Session(self.port, plan.run_dir)
+        self.session.refs = plan.rel(plan.settings.get('refs', 'refs'))
+        self.session.record_refs = plan.emulator and plan.settings.get('record-refs', 'no') == 'yes'
+        self.seen = 0
+
+    def close(self):
+        """-> whether the key session said every key is let go (True too when none was open)."""
+        session, port, din = self.session, self.port, self.din
+        self.session = self.port = self.din = None
+        ok = True
+        try:
+            if session is not None:
+                session.close()
+        except Exception as e:           # noqa: BLE001 - e.g. the unit restarted
+            ok = False
+            self.plan.note('closing the key session: %s' % e)
+        finally:
+            if port is not None:
+                port.close()
+            if din is not None:
+                din.close()
+        return ok
 
 
 class Plan:
@@ -210,9 +358,16 @@ class Plan:
                                                   'emu' if self.emulator else self.unit, stamp))
         os.makedirs(self.run_dir, exist_ok=True)
         self.log = open(os.path.join(self.run_dir, 'log.txt'), 'a', encoding='utf-8')
-        self.results = []                # (step, 'ok' | 'FAIL' | 'skip', detail)
+        self.results = []                # (step, 'ok' | 'FAIL' | 'recovered' | 'skip' | 'readout', detail)
+        self.screen_waits = []           # each expect-screen match: section, reference, ms waited
         self.claimed = False
         self.stall = None                # the flash's stall branch: {'flash', 'cycled'}
+        self.pauses = None               # runpause.Pauses when the host lets the plan pause
+        self.sent = False                # a step that may change the unit has run
+        self.log_from = 0                # where log.txt starts for the next failure's type
+        self.fail_at = self.on_purpose = None    # the section to fail on purpose, and whether it did
+        self.sections = None             # runsections.Sections of a plan that has any
+        self.flash_ran = False           # the flasher was started (summary.json: flash_ran)
 
     def rel(self, p):
         return p if os.path.isabs(p) else os.path.join(self.here, p)
@@ -220,6 +375,11 @@ class Plan:
     def note(self, text):
         self.log.write(text + '\n')
         self.log.flush()
+
+    def mark(self):
+        """The next failure is typed from here on in log.txt."""
+        self.log.flush()
+        self.log_from = os.path.getsize(os.path.join(self.run_dir, 'log.txt'))
 
     def call(self, cmd, cwd=None, timeout=600):
         """Run a command, its output to the log; -> (returncode, last output line)."""
@@ -241,6 +401,12 @@ class Plan:
         g = self.settings.get
         image = self.rel(g('flash'))
         digest = sha256(image)
+        if os.environ.get(FLASH_DONE_ENV):
+            # whoever started this run flashed the image already and read its OS back: nothing is sent
+            done, _, why = os.environ[FLASH_DONE_ENV].partition(' ')
+            if done != digest:
+                raise RuntimeError('%s names another OS file than flash =' % FLASH_DONE_ENV)
+            return digest, 'flashed before this run: ' + (why or 'no detail given')
         if not self.emulator:
             ok, why = self.emulator_gate(digest)
             if not ok:
@@ -255,12 +421,13 @@ class Plan:
         lock = g('lock')
         if lock and not self.emulator:
             cmd = shlex.split(lock, posix=False) + ['run', self.unit, '--'] + cmd
+        self.flash_ran = True            # from here on the flasher may have reached the unit
         rc, last = self.call(cmd, cwd=g('elkflash'), timeout=900)
         if rc == STALL_EXIT and not self.emulator:
             raise FlashStalled(digest, last)
         if rc:
             raise RuntimeError('flash failed: ' + last)
-        return digest, last
+        return digest, check_flash_os(last, g('flash-os') or expected_os(image))
 
     def under_lock(self, cmd):
         lock = self.settings.get('lock')
@@ -380,6 +547,10 @@ class Plan:
     def run(self):
         t0 = time.monotonic()
         digest = None
+        self.fail_at = os.environ.get(runsections.ON_PURPOSE_ENV)
+        if self.fail_at and not self.emulator:   # before the claim, the flash and the port
+            self.results.append(('fail on purpose', 'FAIL', 'only in the emulator: nothing was sent'))
+            return self.finish(t0, digest)
         try:
             mod = self.runner()
         except ImportError as e:
@@ -393,8 +564,10 @@ class Plan:
             return self.run_with(mod, t0)
 
     def run_with(self, runner, t0):
-        session = port = din = None
+        link = Link(self, runner)
         digest = None
+        if any(runsections.kind(n) for n, _ in self.steps):
+            self.sections = runsections.Sections(self, link, runner)
         try:
             rc, last = self.lock('claim', self.unit, '--for', 'test plan ' + self.name,
                                  '--wait', '--timeout', '10m')
@@ -417,30 +590,28 @@ class Plan:
                         self.results.append(('flash', 'FAIL', 'stalled on its restart, new OS written: %s' % e2))
                         return self.finish(t0, digest)
                     self.stall['cycled'] = True
+                    try:                         # as a flash that did not stall: only on the flashed OS
+                        back = check_flash_os(back, self.settings.get('flash-os') or
+                                              expected_os(self.rel(self.settings.get('flash'))))
+                    except RuntimeError as e3:
+                        self.results.append(('flash', 'FAIL', 'stalled on its restart, power cycled by hand: %s'
+                                             % e3))
+                        return self.finish(t0, digest)
                     self.results.append(('flash', 'ok', 'stalled on its restart (new OS written), power cycled '
                                          'by hand, no reflash; ' + back))
                     stall = True
                 except Exception as e:           # noqa: BLE001
                     self.results.append(('flash', 'FAIL', str(e)))
                     return self.finish(t0, digest)
-            # short messages (capture ... short) only when a step asks: else the ports open as before
-            short = uses_short(self.steps) and hasattr(runner, 'wants_short')
-            opener = (lambda name: runner.open_port(name, short=True)) if short else runner.open_port
-            port = opener(self.port)
             try:
-                if self.din and self.din_probe and hasattr(runner, 'din_port'):
-                    din = runner.din_port(self.din, self.din_probe, opener, short)
-                elif self.din and self.din_probe:
-                    raise ValueError('this runner cannot probe DIN interfaces (--din-probe)')
-                else:
-                    din = opener(self.din) if self.din else None
-            except BaseException:
-                port.close()
-                port = None
-                raise
-            session = runner.Session(port, self.run_dir, din=din) if din else runner.Session(port, self.run_dir)
-            session.refs = self.rel(self.settings.get('refs', 'refs'))
-            session.record_refs = self.emulator and self.settings.get('record-refs', 'no') == 'yes'
+                link.open()
+            except Exception as e:               # noqa: BLE001
+                if not (self.sections and self.sections.own_part()):
+                    raise
+                self.note('the port did not open: %s' % e)    # the cleanup asks again, and says why it can't start
+            pause_file = os.environ.get(runpause.ENV)
+            if pause_file and link.session is not None and self.unit not in DIGI_UNITS and not link.session.record_refs:
+                self.pauses = runpause.Pauses(self, link, pause_file)
             failed = False
             if stall:
                 # the stall branch's readback, before the plan's own steps: the screen, and on an
@@ -452,60 +623,202 @@ class Plan:
                 try:
                     for line in lines:
                         self.note('  ' + line)
-                        session.step(line)
+                        link.session.step(line)
                     self.results.append(('stall readback', 'ok', '; '.join(lines)))
                 except Exception as e:           # noqa: BLE001
                     self.results.append(('stall readback', 'FAIL', '%s: %s' % (type(e).__name__, e)))
                     failed = True
-            for name, lines in self.steps:
+                    if self.sections:
+                        self.sections.stopped('stall readback', line)
+            i = 0
+            while i < len(self.steps):
+                name, lines = self.steps[i]
+                i += 1
+                if on_fail(name):
+                    if self.pauses and self.pauses.read:
+                        pass                     # read when the run paused, as the failure left it
+                    elif failed and link.session is not None:
+                        self.readout(link.session, name, lines)
+                    else:
+                        self.results.append((name, 'skip', 'no answer from the unit' if failed else
+                                             'nothing failed'))
+                    continue
+                sec = runsections.kind(name)
+                if sec == 'always':
+                    continue                     # at the end, below
+                if sec == 'recover':
+                    self.results.append((name, 'skip', 'only by name, in a handover'))
+                    continue
                 if failed or (self.emulator and name.endswith('(hardware)')):
                     self.results.append((name, 'skip', ''))
                     continue
                 self.note('[%s]' % name)
-                try:
-                    for i, line in enumerate(lines):
-                        self.note('  ' + line)
-                        words = shlex.split(line, comments=True)
-                        merged = None if session.record_refs else merge_wait(line, lines[i + 1:i + 3])
-                        if merged:
-                            # wait N then expect-screen: poll from now instead, so the
-                            # check passes as soon as the screen is right (see merge_wait)
-                            self.note('    (waiting for the screen instead)')
-                            lines[i + 1:i + 1 + len(merged)] = merged
-                        elif words and words[0].startswith('audio-'):
-                            self.audio(words[0], words[1:])
-                        elif words and words[0].lower() == 'listen' and self.emulator:
-                            self.note('    (nobody listens to the emulator: skipped)')
-                        else:
-                            session.step(line)
+                err, ran = self.section(link, name, list(lines))
+                if err is None and name == self.fail_at:
+                    self.on_purpose, failed = name, True
+                    self.results.append((name, 'FAIL', runsections.ON_PURPOSE_SAID))
+                    if self.sections:
+                        self.sections.stop = dict(runsections.ON_PURPOSE, missed_key=False)
+                    continue
+                if err is None:
                     self.results.append((name, 'ok', ''))
-                except Exception as e:           # noqa: BLE001 - recorded as the step's failure
-                    import traceback
-                    traceback.print_exc(file=self.log)
-                    self.results.append((name, 'FAIL', '%s: %s' % (type(e).__name__, e)))
+                    if self.pauses:
+                        self.pauses.passed(i - 1)
+                    if self.sections:
+                        self.sections.fresh = False
+                    continue
+                self.results.append((name, 'FAIL', '%s: %s' % (type(err).__name__, err)))
+                if self.sections and self.sections.goes_on(name, ran):
+                    continue
+                to = self.pauses.failed(i - 1, ran[-1], ran) if self.pauses else None
+                if to is None:
                     failed = True
+                    if self.sections:
+                        self.sections.stopped(name, ran[-1])
+                else:
+                    i = to
+            if self.sections:
+                self.sections.clean(any(r[1] == 'FAIL' for r in self.results))
         finally:
-            if session is not None:
-                try:
-                    session.close()
-                except Exception as e:           # noqa: BLE001 - e.g. the unit restarted
-                    self.note('closing the key session: %s' % e)
-                finally:
-                    port.close()
-                    if din is not None:
-                        din.close()
+            link.close()
             if hasattr(runner, 'OUT'):
                 runner.OUT = None
         return self.finish(t0, digest)
 
+    def section(self, link, name, lines):
+        """Run a section's lines. -> (None, lines run), or (its failure, lines run with the failing
+        one last)."""
+        k = 0
+        try:
+            while k < len(lines):
+                try:
+                    self.line(link.session, lines, k)
+                except Exception as e:           # noqa: BLE001 - recorded as the step's failure
+                    import traceback
+                    traceback.print_exc(file=self.log)
+                    if not (self.pauses and self.pauses.repeat(
+                            name, lines[k], e, lambda: self.line(link.session, lines, k))):
+                        return e, lines[:k + 1]
+                k += 1
+                self.waits(link, name)
+            return None, lines
+        finally:
+            self.waits(link, name)
+
+    def waits(self, link, name):
+        """Keep the screen waits the session noted since the last call."""
+        got = getattr(link.session, 'screen_waits', [])
+        for ref, ms, since in got[link.seen:]:
+            self.screen_waits.append({'step': name, 'ref': ref, 'ms': ms, 'since_step_before_ms': since})
+        link.seen = len(got)
+
+    def line(self, session, lines, k):
+        """Run lines[k]; a wait folded into the check after it puts the merged lines in their place."""
+        line = lines[k]
+        self.note('  ' + line)
+        words = shlex.split(line, comments=True)
+        if words and words[0].lower() not in runsections.NO_SENDS:
+            self.sent = True
+        merged = None if session.record_refs else merge_wait(line, lines[k + 1:k + 3])
+        if merged:
+            # wait N then expect-screen: poll from now instead, so the
+            # check passes as soon as the screen is right (see merge_wait)
+            self.note('    (waiting for the screen instead)')
+            lines[k + 1:k + 1 + len(merged)] = merged
+        elif words and words[0].startswith('audio-'):
+            self.audio(words[0], words[1:])
+        elif words and words[0].lower() == 'listen' and self.emulator:
+            self.note('    (nobody listens to the emulator: skipped)')
+        else:
+            session.step(line)
+
+    def readout(self, session, name, lines):
+        """An [on fail] section after a failure: every line, whatever the one before did."""
+        self.note('[%s] (after the failure)' % name)
+        errors = []
+        for line in lines:
+            self.note('  ' + line)
+            try:
+                session.step(line)
+            except Exception as e:           # noqa: BLE001 - recorded, the next line still runs
+                self.note('    failed: %s: %s' % (type(e).__name__, e))
+                errors.append('%s: %s: %s' % (line.split()[0], type(e).__name__, e))
+        self.results.append((name, 'readout', '%d of %d step(s) done%s' % (
+            len(lines) - len(errors), len(lines), '; ' + '; '.join(errors) if errors else '')))
+
+    def failure_type(self, first):
+        """A failed run's failure type (elkbench's failtypes, found by ELKBENCH_FAILTYPES) as a dict, or
+        None when there is no failtypes (a run outside elkbench). From log.txt, the first failure and,
+        for a flash, the flasher's log. Never raises: an error becomes {'error': ...}."""
+        path = os.environ.get('ELKBENCH_FAILTYPES')
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                'elkbench_failtypes_%s' % hashlib.sha256(os.path.abspath(path).encode()).hexdigest()[:12], path)
+            ft = sys.modules.get(spec.name)
+            if ft is None:                   # registered first: its dataclass looks its module up
+                ft = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = ft
+                try:
+                    spec.loader.exec_module(ft)
+                except BaseException:
+                    sys.modules.pop(spec.name, None)
+                    raise
+            self.log.flush()
+            with open(os.path.join(self.run_dir, 'log.txt'), encoding='utf-8', errors='replace') as fh:
+                fh.seek(max(self.log_from, self.pauses.log_from if self.pauses else 0))    # past failures already dealt with
+                # not the commands it ran: the flasher's command line would make every failure a flash's
+                text = ''.join(l for l in fh if not l.startswith('$ '))
+            if first:
+                text += '\nfirst failure, %s: %s\n' % (first[0], first[2])
+            g = self.settings.get
+            want = (g('flash-os') or expected_os(self.rel(g('flash')))) if g('flash') else None
+            flog = os.path.join(self.run_dir, 'elkflash.log')
+            flash_log = None
+            if os.path.isfile(flog):
+                with open(flog, encoding='utf-8', errors='replace') as fh:
+                    flash_log = fh.read()
+            return ft.classify(text, expected_os=want, flash_log=flash_log).as_dict()
+        except Exception as e:           # noqa: BLE001 - typing must never fail or hide the run's result
+            return {'error': '%s: %s' % (type(e).__name__, e)}
+
     def finish(self, t0, digest):
+        s = self.sections
+        if s:
+            s.not_reached()
         ok = all(r[1] != 'FAIL' for r in self.results) and any(r[1] == 'ok' for r in self.results)
         first = next((r for r in self.results if r[1] == 'FAIL'), None)
         summary = {'plan': self.path, 'name': self.name, 'unit': self.unit, 'emulator': self.emulator,
                    'pass': ok, 'seconds': round(time.monotonic() - t0, 1), 'flash_sha256': digest,
-                   'steps': [{'step': n, 'result': r, 'detail': d} for n, r, d in self.results]}
+                   'steps': [{'step': n, 'result': r, 'detail': d} for n, r, d in self.results],
+                   'screen_waits': self.screen_waits}
+        p = self.pauses
+        recovered = ok and bool(p and p.recovered())
+        if recovered:
+            ok = summary['pass'] = False     # never a pass: `verdict` says what it is
+            first = next((r for r in self.results if r[1] == 'recovered'), None)
+        verdict = runpause.RECOVERED if recovered else 'PASS' if ok else 'FAIL'
+        if p and (p.done or p.repeats):
+            summary.update(verdict=verdict, handovers=p.done, repeated_reads=p.repeats)
+        if p and p.why_not:
+            summary['not_handed_over'] = p.why_not
+        if s:
+            summary.update(s.summary())
+        if self.on_purpose:
+            summary['on_purpose'] = self.on_purpose
+            summary.setdefault('stop', dict(runsections.ON_PURPOSE, missed_key=False))
         if self.stall:
             summary['stall'] = self.stall
+        if self.flash_ran:
+            summary['flash_ran'] = True
+        if not ok:
+            failure = dict(runsections.ON_PURPOSE) if first and first[0] == self.on_purpose else \
+                (p.done or p.repeats)[0]['failure'] if recovered else (
+                p and p.kind_of(first) or s and s.kind_of(first) or self.failure_type(first))
+            if failure:
+                summary['failure'] = failure
         with open(os.path.join(self.run_dir, 'summary.json'), 'w', encoding='utf-8') as fh:
             json.dump(summary, fh, indent=1)
         if self.claimed and self.stall and not self.stall['cycled']:
@@ -514,7 +827,8 @@ class Plan:
             print('the %s STALLED on its restart and was not seen power-cycled: the claim is kept' % self.unit,
                   file=self.stdout)
         if self.claimed:
-            note = 'test plan %s: %s' % (self.name, 'PASS' if ok else 'FAIL at %s' % first[0])
+            note = 'test plan %s: %s' % (self.name, verdict if ok or recovered else 'FAIL at %s' % (
+                first[0] if first else 'a step before its cleanup'))
             if self.stall:
                 note += "; the flash stalled on its restart, power cycled by hand"
             if self.settings.get('note'):
@@ -522,7 +836,7 @@ class Plan:
             self.lock('release', self.unit, '--note', note)
         self.log.close()
         lines = ['%s on %s: %s (%d steps, %.0f s) - %s' % (
-            self.name, 'the emulator' if self.emulator else self.unit, 'PASS' if ok else 'FAIL',
+            self.name, 'the emulator' if self.emulator else self.unit, verdict,
             len(self.results), summary['seconds'], self.run_dir)]
         if not self.quiet or not ok:
             lines += ['  %-4s %s' % (r, n) for n, r, _ in self.results]
@@ -530,10 +844,15 @@ class Plan:
             lines.append('STALL: the flash stalled on its restart (new OS written; no reflash): %s' % (
                 'power cycled by hand, read back' if self.stall['cycled'] else
                 'not seen power-cycled, the unit stays marked as stalled and the claim is kept'))
-        if first:
+        if p:
+            lines += p.lines()
+        if s:
+            lines += s.lines()
+        if first and not recovered and not (s and s.failed_before):    # else the first one came before this part
             lines.append('first failure, %s: %s' % (first[0], first[2]))
         print('\n'.join(lines), file=self.stdout)
-        return 0 if ok else 1
+        return runpause.RECOVERED_EXIT if recovered else 0 if ok else \
+            runsections.WENT_ON_EXIT if s and s.went_on_only() else 1
 
 
 def run_plan(path, port=None, quiet=False, din=None, din_probe=None):

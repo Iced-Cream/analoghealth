@@ -44,6 +44,7 @@ class Watchdog:
     def __init__(self, timeout=DEFAULT_TIMEOUT):
         self.timeout = timeout
         self.stuck = None           # the call that did not return
+        self.abandoned = None       # why the run gave its port up (abandon)
         self._jobs = queue.Queue()
         self._worker = None
         self._lock = threading.Lock()
@@ -86,6 +87,14 @@ def stuck():
     return WATCHDOG.stuck
 
 
+def abandon(reason):
+    """The run gave its port up on purpose (analogrun's tap-noreply: the unit stopped, and the
+    driver failed or hung after it). The handles are left to the process's end, and a hung call
+    after this is expected: exit_if_stuck keeps the run's own code, still ending at once."""
+    if not WATCHDOG.abandoned:
+        WATCHDOG.abandoned = reason
+
+
 def hard_exit(code):
     """End the process at once, without the interpreter's shutdown or the DLLs'
     unload code, either of which can wait on the stuck call."""
@@ -104,7 +113,11 @@ def hard_exit(code):
 
 
 def exit_if_stuck(code):
-    """For a main(): `code`, or hard_exit with STUCK_EXIT after a hung call."""
+    """For a main(): `code`, or hard_exit with STUCK_EXIT after a hung call. After abandon,
+    hard_exit with `code` itself: open or hung handles must not hold the exit, and a call that
+    hung on the given-up port is no failure of the run."""
+    if WATCHDOG.abandoned:
+        hard_exit(code)
     if WATCHDOG.stuck:
         hard_exit(STUCK_EXIT)
     return code

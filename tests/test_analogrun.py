@@ -5,6 +5,7 @@
 asked: no MIDI device is opened, and no key session (that is test_keys.py)."""
 from pathlib import Path
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -416,6 +418,56 @@ class SessionTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.s.step(bad)
 
+    def test_program_change(self):
+        self.s.run('pc 1 0; pc 16 127; pc 3 5')
+        self.assertEqual(self.unit.short, [(0xC0, 0), (0xCF, 127), (0xC2, 5)])
+        for bad in ('pc 1 128', 'pc 0 1', 'pc 17 1', 'pc 1', 'pc 1 2 3'):
+            with self.assertRaises(ValueError, msg=bad):
+                self.s.step(bad)
+        din = FakeDin()
+        s = analogrun.Session(self.unit, self.tmp.name, din)
+        s.run('pc 2 9 din')
+        self.assertEqual(din.got, [bytes((0xC1, 9))])
+        self.assertEqual(self.unit.short, [(0xC0, 0), (0xCF, 127), (0xC2, 5)])
+
+    def test_song_position_pointer(self):
+        self.s.run('spp 0; spp 1; spp 127; spp 128; spp 16383; spp 0x80')
+        self.assertEqual(self.unit.short, [(0xF2, 0, 0), (0xF2, 1, 0), (0xF2, 0x7F, 0), (0xF2, 0, 1),
+                                           (0xF2, 0x7F, 0x7F), (0xF2, 0, 1)])
+        for bad in ('spp -1', 'spp 16384', 'spp 1.5', 'spp x', 'spp', 'spp 1 2', 'spp 1 din'):
+            with self.assertRaises(ValueError, msg=bad):
+                self.s.step(bad)
+        self.assertEqual(len(self.unit.short), 6)        # nothing sent for a bad one
+        din = FakeDin()
+        s = analogrun.Session(self.unit, self.tmp.name, din)
+        with self.assertRaises(ValueError):
+            s.step('spp 4 din')                          # USB only
+        self.assertEqual(din.got, [])
+
+    def test_spp_beats_matches_bytes(self):
+        for beats, want in ((0, (0, 0)), (1, (1, 0)), (127, (0x7F, 0)), (128, (0, 1)), (16383, (0x7F, 0x7F))):
+            self.assertEqual(analogrun.spp_beats([str(beats)]), beats)
+            self.assertEqual((beats & 0x7F, beats >> 7), want)
+
+    def test_spp_over_the_emulator_socket(self):
+        """spp reaches an analog-emu style --usb-midi-tcp server (midisock) as the 3 bytes F2 lsb msb."""
+        import socket
+        import midisock
+        srv = socket.socket()
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        port = midisock.Port('tcp:127.0.0.1:%d' % srv.getsockname()[1])
+        self.addCleanup(port.close)
+        conn, _ = srv.accept()
+        self.addCleanup(conn.close)
+        analogrun.Session(port, self.tmp.name).run('spp 0; spp 128; spp 16383')
+        conn.settimeout(5)
+        got = b''
+        while len(got) < 9:
+            got += conn.recv(64)
+        self.assertEqual(got, bytes([0xF2, 0, 0, 0xF2, 0, 1, 0xF2, 0x7F, 0x7F]))
+
     def test_din_short_messages(self):
         din = FakeDin()
         s = analogrun.Session(self.unit, self.tmp.name, din)
@@ -460,6 +512,22 @@ class SessionTest(unittest.TestCase):
             self.s.step('ping')
         self.assertIn("ping: product 0x10 'Analog Rytm MKII', OS 1.74", out.getvalue())
 
+    def test_try_readouts_on_a_unit_that_answers(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run('try ping; try shot t.png')
+        self.assertIn("ping: product 0x10 'Analog Rytm MKII'", out.getvalue())
+        self.assertNotIn('no answer', out.getvalue())
+        self.assertTrue(Path(self.tmp.name, 't.png').exists())
+
+    def test_try_is_for_readouts_only(self):
+        for bad in ('try', 'try tap NO', 'try cc 1 7 100', 'try try ping', 'try send x.syx'):
+            with self.assertRaisesRegex(ValueError, 'try'):
+                self.s.step(bad)
+        self.assertEqual(self.unit.short, [])
+        with self.assertRaisesRegex(ValueError, r'tap-noreply KEY \[MS\]'):
+            self.s.step('tap-noreply')
+
     def test_syx_files_and_compare(self):
         two = [KIT[0], make_kit('X', 1)]
         path = Path(self.tmp.name, 'k.syx')
@@ -498,6 +566,372 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), bytes(100))
         with self.assertRaises(SystemExit):
             run('clear', '/projects/1', str(backup))
+
+
+class DeadUnit(FakeUnit):
+    """A unit whose firmware has stopped: every request is sent, nothing ever answers."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    def send(self, data):
+        self.sent.append(bytes(data))
+
+    def receive(self, seconds=1.0, until=None):
+        if until:
+            until([])
+        return []
+
+
+class DeadKeys:
+    """A key session whose tap is sent and never answered, nor its cancel."""
+
+    def __init__(self, events, answers=False):
+        self.events, self.answers = events, answers
+
+    def tap(self, key, ms=None):
+        self.events.append(('tap', key, ms))
+        if not self.answers:
+            raise TimeoutError('key cleanup or action still pending; not replayed')
+
+    def cancel(self):
+        self.events.append(('cancel',))
+        if not self.answers:
+            raise TimeoutError('cancel delivery unknown; not replayed, hold lease remains in force')
+
+
+class NoReplyTest(unittest.TestCase):
+    """tap-noreply and try against a unit that never answers (a firmware stopped by the key)."""
+
+    def setUp(self):
+        self.unit = DeadUnit()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = analogrun.Session(self.unit, self.tmp.name)
+        self.events = []
+
+    def run_steps(self, text):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run(text)
+        return out.getvalue()
+
+    def test_tap_noreply_without_an_answer(self):
+        self.s._keys = DeadKeys(self.events)
+        out = self.run_steps('tap-noreply YES 120')
+        self.assertIn('tap-noreply YES: no answer (expected)', out)
+        self.assertIn('key session not cancelled', out)
+        self.assertEqual(self.events, [('tap', 'YES', 120), ('cancel',)])   # a cancel was tried
+        self.assertIsNone(self.s._keys)               # given up: close() waits on nothing
+        self.s.close()
+        self.assertEqual(self.events, [('tap', 'YES', 120), ('cancel',)])
+
+    def test_tap_noreply_that_is_answered(self):
+        self.s._keys = DeadKeys(self.events, answers=True)
+        out = self.run_steps('tap-noreply DOWN')
+        self.assertIn('tap-noreply DOWN: the unit answered', out)
+        self.assertEqual(self.events, [('tap', 'DOWN', None)])
+        self.assertIsNotNone(self.s._keys)
+
+    def test_tap_noreply_opening_the_key_session_gets_no_answer(self):
+        # no key session yet: opening one (RemoteKeys, its caps request) times out on the dead unit
+        out = self.run_steps('tap-noreply YES')
+        self.assertIn('tap-noreply YES: no answer (expected)', out)
+        self.assertTrue(self.unit.sent)               # the request went out
+        self.assertIsNone(self.s._keys)
+
+    def test_try_readouts_get_no_answer_and_the_run_goes_on(self):
+        self.s._keys = DeadKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry ping\ntry dump 0x4565f368 252 k1.bin\n'
+                             'try stats\ntry shot dead.png\nsay still here')
+        self.assertIn('try: no answer: ping', out)
+        self.assertIn('try: no answer: dump 0x4565f368 252 k1.bin', out)
+        self.assertIn('try: no answer: stats', out)
+        self.assertIn('try: no answer: shot dead.png', out)
+        self.assertIn('still here', out)
+        self.assertFalse(Path(self.tmp.name, 'k1.bin').exists())     # nothing read, nothing written
+        self.assertFalse(Path(self.tmp.name, 'dead.png').exists())
+
+    def test_a_plain_readout_still_fails(self):
+        with self.assertRaises(TimeoutError):
+            self.s.step('ping')
+        with self.assertRaises(TimeoutError):
+            self.s.step('dump 0x4565f368 252 k1.bin')
+
+    def test_try_keeps_other_errors(self):
+        with self.assertRaises(ValueError):           # a bad address is the plan's mistake, not silence
+            self.s.step('try dump 0x10 4 x.bin')
+
+    def test_plan_passes_with_no_answers(self):
+        events, unit = self.events, self.unit
+
+        class Port(FakeUnit):
+            def __new__(cls, *_name):
+                return unit
+        saved = analogrun.open_port, analogrun.RemoteKeys
+        analogrun.open_port = Port
+        analogrun.RemoteKeys = lambda diag: DeadKeys(events)
+        self.addCleanup(lambda: (setattr(analogrun, 'open_port', saved[0]),
+                                 setattr(analogrun, 'RemoteKeys', saved[1])))
+        plan = Path(self.tmp.name, 'crash.txt')
+        plan.write_text('name = crash\nemulator = yes\n[crash]\ntap-noreply YES\n'
+                        'try ping\ntry dump 0x4565f368 252 k1.bin\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = analogrun.main(['--quiet', 'run', str(plan)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn('crash on the emulator: PASS', out.getvalue())
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        log = (run / 'log.txt').read_text()
+        self.assertIn('no answer (expected)', log)
+        self.assertIn('try: no answer: ping', log)
+        self.assertIn('try: no answer: dump', log)
+
+    def test_try_in_an_on_fail_section(self):
+        import testplan
+        path = Path(self.tmp.name, 'p.txt')
+        path.write_text('[a]\nwait 0\n[on fail]\ntry ping\ntry dump 0x40000000 4 a.bin\n')
+        self.assertEqual(len(testplan.parse(str(path))[1]), 2)
+
+
+class DriverErrorUnit(DeadUnit):
+    """A stopped unit whose MIDI driver fails once the key went out (T290 on Windows:
+    "midiOutLongMsg failed: 1"), with winmidi's abandon and close recorded."""
+
+    def __init__(self, fail_after=0):
+        super().__init__()
+        self.fail_after, self.abandoned, self.closed = fail_after, [], 0
+
+    def send(self, data):
+        if len(self.sent) >= self.fail_after:
+            raise OSError('midiOutLongMsg failed: 1')
+        super().send(data)
+
+    def abandon(self, reason):
+        self.abandoned.append(reason)
+
+    def close(self):
+        self.closed += 1
+
+
+class DriverErrorKeys(DeadKeys):
+    """A key session whose tap goes out and whose next request fails in the driver."""
+
+    def tap(self, key, ms=None):
+        self.events.append(('tap', key, ms))
+        raise OSError('midiOutLongMsg failed: 1')
+
+
+class DriverErrorTest(unittest.TestCase):
+    """tap-noreply and try when the MIDI driver fails after the key (an OSError, not a timeout)."""
+
+    def setUp(self):
+        self.unit = DriverErrorUnit()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = analogrun.Session(self.unit, self.tmp.name)
+        self.events = []
+
+    def run_steps(self, text):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run(text)
+        return out.getvalue()
+
+    def test_a_driver_error_after_the_key_is_no_answer(self):
+        self.s._keys = DriverErrorKeys(self.events)
+        out = self.run_steps('tap-noreply YES 120')
+        self.assertIn('tap-noreply YES: no answer (expected; MIDI driver error): midiOutLongMsg failed: 1', out)
+        self.assertEqual(self.events, [('tap', 'YES', 120)])   # no cancel sent into a failed driver
+        self.assertIsNone(self.s._keys)
+        self.assertEqual(len(self.unit.abandoned), 1)
+        self.assertIn('midiOutLongMsg failed: 1', self.s.port_gone)
+        self.s.close()                                    # waits on nothing, sends nothing
+        self.assertEqual(self.events, [('tap', 'YES', 120)])
+
+    def test_the_try_steps_after_it_send_nothing(self):
+        self.s._keys = DriverErrorKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry shot dead.png\ntry ping\n'
+                             'try dump 0x4565f368 252 k1.bin\nsay still here')
+        for step in ('shot dead.png', 'ping', 'dump 0x4565f368 252 k1.bin'):
+            self.assertIn('try: no answer: %s (not sent: the port was given up' % step, out)
+        self.assertIn('still here', out)
+        self.assertEqual(self.unit.sent, [])
+        self.assertEqual(len(self.unit.abandoned), 1)
+        self.assertFalse(Path(self.tmp.name, 'k1.bin').exists())
+
+    def test_a_driver_error_in_a_try_step_is_no_answer(self):
+        # tap-noreply timed out (the old case); the first try's request then fails in the driver
+        self.s._keys = DeadKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry ping\ntry dump 0x4565f368 252 k1.bin')
+        self.assertIn('tap-noreply YES: no answer (expected)', out)
+        self.assertIn('try: no answer: ping (MIDI driver error: midiOutLongMsg failed: 1)', out)
+        self.assertIn('try: no answer: dump 0x4565f368 252 k1.bin (not sent', out)
+        self.assertEqual(len(self.unit.abandoned), 1)
+
+    def test_a_driver_error_on_the_cancel(self):
+        class CancelFails(DeadKeys):
+            def cancel(self):
+                self.events.append(('cancel',))
+                raise OSError('midiOutLongMsg failed: 1')
+        self.s._keys = CancelFails(self.events)
+        out = self.run_steps('tap-noreply YES')
+        self.assertIn('key session not cancelled (MIDI driver error)', out)
+        self.assertEqual(len(self.unit.abandoned), 1)
+
+    def test_a_hung_call_after_the_key_is_no_answer(self):
+        import midiwatch
+
+        class HungKeys(DeadKeys):
+            def tap(self, key, ms=None):
+                self.events.append(('tap', key, ms))
+                raise midiwatch.Stuck('midiOutLongMsg', 10, 'Windows MIDI did not return from midiOutLongMsg')
+        self.s._keys = HungKeys(self.events)
+        out = self.run_steps('tap-noreply YES\ntry ping')
+        self.assertIn('no answer (expected; MIDI driver error)', out)
+        self.assertIn('Stuck', self.s.port_gone)
+        self.assertIn('try: no answer: ping (not sent', out)
+
+    def test_c1s_hand_steps_after_it_send_nothing(self):
+        # C1's check f: the key, the tried reads, a wait, then the person's listen step (hardware
+        # path: a host removes the flag file when they have finished). listen closes the session
+        # first, which must not touch the given-up port.
+        import threading
+        self.s._keys = DriverErrorKeys(self.events)
+        flag = Path(self.tmp.name, 'listen.flag')
+
+        def finish():
+            for _ in range(200):
+                if flag.exists():
+                    flag.unlink()
+                    return
+                time.sleep(0.01)
+        t = threading.Thread(target=finish)
+        t.start()
+        saved = os.environ.get('ANALOGRUN_LISTEN_FILE')
+        os.environ['ANALOGRUN_LISTEN_FILE'] = str(flag)
+        try:
+            out = self.run_steps('tap-noreply YES\ntry shot f.png\ntry ping\ntry dump 0x45660130 348 k1.bin\n'
+                                 'wait 0\nlisten the A4 screen after UI CRASH. allowed: look only. needs: the key.\n'
+                                 'say section done')
+        finally:
+            t.join(5)
+            if saved is None:
+                os.environ.pop('ANALOGRUN_LISTEN_FILE', None)
+            else:
+                os.environ['ANALOGRUN_LISTEN_FILE'] = saved
+        self.assertIn('finished listening', out)
+        self.assertIn('section done', out)
+        self.assertEqual(self.unit.sent, [])
+        self.assertEqual(self.events, [('tap', 'YES', None)])
+
+    def test_a_plain_step_after_it_still_fails(self):
+        self.s._keys = DriverErrorKeys(self.events)
+        self.run_steps('tap-noreply YES')
+        with self.assertRaises(OSError):
+            self.s.step('ping')                           # only try is forgiven
+        with self.assertRaisesRegex(RuntimeError, 'given up'):
+            self.s.step('tap-noreply YES')
+
+    def test_plan_passes_and_the_port_is_not_closed(self):
+        events, unit = self.events, self.unit
+
+        class Port(FakeUnit):
+            def __new__(cls, *_name):
+                return unit
+        saved = analogrun.open_port, analogrun.RemoteKeys
+        analogrun.open_port = Port
+        analogrun.RemoteKeys = lambda diag: DriverErrorKeys(events)
+        self.addCleanup(lambda: (setattr(analogrun, 'open_port', saved[0]),
+                                 setattr(analogrun, 'RemoteKeys', saved[1])))
+        plan = Path(self.tmp.name, 'crash.txt')
+        plan.write_text('name = crash\nemulator = yes\n[crash]\ntap-noreply YES\n'
+                        'try shot k1.png\ntry ping\ntry dump 0x4565f368 252 k1.bin\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = analogrun.main(['--quiet', 'run', str(plan)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn('crash on the emulator: PASS', out.getvalue())
+        self.assertEqual(len(unit.abandoned), 1)
+        self.assertEqual(unit.sent, [])
+        log = (sorted(Path(self.tmp.name, 'runs').iterdir())[-1] / 'log.txt').read_text()
+        self.assertIn('MIDI driver error', log)
+        self.assertIn('try: no answer: ping (not sent', log)
+        self.assertNotIn('closing the key session', log)
+
+
+class ReopenTest(unittest.TestCase):
+    """reopen: after a restart the old port's handles fail; the port is opened again by name."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.abandoned, self.opens = [], []
+        test = self
+
+        class Stale(FakeUnit):
+            opened_as = {'name': 'Analog Four', 'short': False, 'realtime': False}
+
+            def send(self, data):
+                raise OSError('midiOutLongMsg failed: 64')
+
+            def abandon(self, reason='given up'):
+                test.abandoned.append(reason)
+
+        self.old = Stale()
+        self.s = analogrun.Session(self.old, self.tmp.name)
+        self.fresh = FakeUnit()
+        self.fresh.opened_as = Stale.opened_as
+        self.fresh.abandon = lambda reason='': test.abandoned.append(reason)
+        self.away = 2                                   # the unit's port is missing this many opens
+
+        def opener(name, short=False, realtime=False):
+            self.opens.append((name, short, realtime))
+            if self.away:
+                self.away -= 1
+                raise OSError('expected one Analog Four MIDI port pair (ports: none)')
+            return self.fresh
+        saved = analogrun.open_port
+        analogrun.open_port = opener
+        self.addCleanup(setattr, analogrun, 'open_port', saved)
+        saved_sleep = analogrun.time.sleep
+        analogrun.time.sleep = lambda s: None
+        self.addCleanup(setattr, analogrun.time, 'sleep', saved_sleep)
+
+    def test_a_plain_ping_on_the_stale_port_fails(self):
+        with self.assertRaisesRegex(OSError, 'failed: 64'):
+            self.s.step('ping')
+
+    def test_reopen_opens_the_port_again_and_pings(self):
+        self.s._keys = object()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.s.run('reopen 10; ping')
+        self.assertEqual(self.abandoned, ['reopen: the unit restarted'])
+        self.assertEqual(self.opens, [('Analog Four', False, False)] * 3)
+        self.assertIs(self.s.port.port, self.fresh)
+        self.assertIsNone(self.s._keys)
+        self.assertIn("reopen: port opened 1 time(s); ping: product 0x10 'Analog Rytm MKII'", out.getvalue())
+
+    def test_reopen_gives_up_after_seconds(self):
+        self.away = 10 ** 6
+        with self.assertRaisesRegex(TimeoutError, 'reopen: no answer within 0.01 s'):
+            self.s.step('reopen 0.01')
+
+    def test_a_port_without_opened_as_is_kept(self):
+        unit = FakeUnit()                               # the emulator's TCP port
+        s = analogrun.Session(unit, self.tmp.name)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            s.step('reopen')
+        self.assertIs(s.port.port, unit)
+        self.assertEqual(self.opens, [])
+        self.assertIn('port opened 0 time(s)', out.getvalue())
+
+    def test_reopen_words(self):
+        with self.assertRaisesRegex(ValueError, r'reopen \[SECONDS\]'):
+            self.s.step('reopen 1 2')
 
 
 class StallMarkTest(unittest.TestCase):
@@ -556,6 +990,14 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.unit.short, [(0xB0, 7, 100), (0xB0, 7, 90)])
 
+    def test_plan_with_spp(self):
+        rc, out = self.run_plan('name = s\nemulator = yes\n[pos]\nspp 0\nspp 128\nspp 16383\n')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.unit.short, [(0xF2, 0, 0), (0xF2, 0, 1), (0xF2, 0x7F, 0x7F)])
+        rc, out = self.run_plan('name = s\nemulator = yes\n[pos]\nspp 16384\n')
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(len(self.unit.short), 3)           # the bad one sent nothing
+
     def test_record_then_compare(self):
         head = 'name = home check\nemulator = yes\nrefs = refs\n'
         rc, out = self.run_plan(head + 'record-refs = yes\n[boot]\nexpect-screen home\n[midi]\ncc 10 74 64\n')
@@ -564,6 +1006,11 @@ class PlanTest(unittest.TestCase):
         rc, out = self.run_plan(head + '[boot]\nexpect-screen home\n[midi]\ncc 10 74 64\n')
         self.assertEqual((rc, out.count('\n')), (0, 1), out)      # quiet: one line on success
         self.assertIn('home check on the emulator: PASS (2 steps', out)
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        (w,) = json.loads((run / 'summary.json').read_text())['screen_waits']
+        self.assertEqual((w['step'], w['ref']), ('boot', 'home.bin'))
+        self.assertTrue(0 <= w['ms'] < 1000 and w['since_step_before_ms'] is None, w)  # the plan's first step
+        self.assertIn('matched home.bin after %d ms' % w['ms'], (run / 'log.txt').read_text())
         self.unit.pixels = bytes(len(self.unit.pixels))
         rc, out = self.run_plan(head + '[boot]\nexpect-screen home\n[midi]\ncc 10 74 64\n')
         self.assertEqual(rc, 1)
@@ -687,6 +1134,67 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('first failure, keys: AssertionError: asked to', out)
 
+    def fake_runner(self):
+        fake = Path(self.tmp.name, 'fake')
+        fake.mkdir(exist_ok=True)
+        (fake / 'digirun.py').write_text(
+            'import os\n'
+            'def open_port(name):\n'
+            '    return type("P", (), {"close": lambda self: None, "name": name})()\n'
+            'class Session:\n'
+            '    def __init__(self, port, out):\n'
+            '        self.port, self.out = port, out\n'
+            '    def step(self, line):\n'
+            '        with open(os.path.join(self.out, "steps.txt"), "a") as fh:\n'
+            '            fh.write(line + "\\n")\n'
+            '        if line.startswith("fail") or line == "shot broken.png":\n'
+            '            raise TimeoutError("asked to")\n'
+            '    def close(self):\n'
+            '        pass\n')
+        return 'name = of\nunit = digitone\nemulator = yes\nport = tcp:127.0.0.1:7311\ndigirun = fake\n'
+
+    def test_on_fail_runs_only_after_a_failure(self):
+        head = self.fake_runner()
+        tail = '[on fail: readout]\ndump 0x40000000 4 a.bin\nshot broken.png\nstats\n'
+        rc, out = self.run_plan(head + '[a]\nwait 0\n[b]\nfail now\n[c]\ntap NO\n' + tail, quiet=False)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('first failure, b: TimeoutError: asked to', out)     # the verdict is the failure's
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        # c is skipped; every readout line runs, the broken shot too, and the one after it
+        self.assertEqual((run / 'steps.txt').read_text().splitlines(),
+                         ['wait 0', 'fail now', 'dump 0x40000000 4 a.bin', 'shot broken.png', 'stats'])
+        steps = {s['step']: s for s in json.loads((run / 'summary.json').read_text())['steps']}
+        self.assertEqual(steps['c']['result'], 'skip')
+        self.assertEqual(steps['on fail: readout']['result'], 'readout')
+        self.assertIn('2 of 3 step(s) done; shot: TimeoutError', steps['on fail: readout']['detail'])
+        rc, out = self.run_plan(head + '[a]\nwait 0\n' + tail, quiet=False)
+        self.assertEqual(rc, 0, out)                                       # nothing failed: skipped
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        self.assertEqual((run / 'steps.txt').read_text().splitlines(), ['wait 0'])
+
+    def test_a_flash_done_before_the_run(self):
+        """ANALOGRUN_FLASH_DONE: the flash step passes and sends nothing, the steps run, the summary names the file."""
+        img = Path(self.tmp.name, 'X.syx')
+        img.write_bytes(b'abc')
+        digest = hashlib.sha256(b'abc').hexdigest()
+        head = self.fake_runner() + 'flash = X.syx\nelkflash = no-such-folder\n'
+        with unittest.mock.patch.dict(os.environ, {'ANALOGRUN_FLASH_DONE': digest + ' OS X read twice'}):
+            rc, out = self.run_plan(head + '[a]\nwait 0\n', quiet=False)
+        self.assertEqual(rc, 0, out)
+        run = sorted(Path(self.tmp.name, 'runs').iterdir())[-1]
+        summ = json.loads((run / 'summary.json').read_text())
+        flash = next(s for s in summ['steps'] if s['step'] == 'flash')
+        self.assertEqual((summ['pass'], summ['flash_sha256'], flash['result']), (True, digest, 'ok'))
+        self.assertIn('OS X read twice', flash['detail'])
+        self.assertEqual((run / 'steps.txt').read_text().splitlines(), ['wait 0'])
+
+    def test_on_fail_is_last_and_reads_only(self):
+        with self.assertRaisesRegex(ValueError, r'comes after an \[on fail\] section'):
+            self.testplan.parse(self.plan('[a]\nwait 0\n[on fail]\nstats\n[b]\nwait 0\n'))
+        with self.assertRaisesRegex(ValueError, r"has 'tap': an \[on fail\] section reads only"):
+            self.testplan.parse(self.plan('[a]\nwait 0\n[on fail: x]\ntap NO\n'))
+        self.assertEqual(len(self.testplan.parse(self.plan('[a]\nwait 0\n[On fail]\nping\n'))[1]), 2)
+
     def test_din_plan(self):
         din = FakeDin()
         analogrun.open_port = ports(self.unit, din)       # setUp's cleanup puts it back
@@ -798,6 +1306,34 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(d)), ['r-diff.png', 'r-got.png', 'r.bin'])
         with self.assertRaisesRegex(ValueError, 'rows=A-B'):
             s.step('expect-screen r rows=9-2')
+
+    def test_expect_screen_logs_its_wait(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, 'r.bin'), 'wb') as fh:
+            fh.write(bytes(128 * 8))
+        lit = bytes([1]) + bytes(128 * 8 - 1)
+        calls = []
+
+        class Rpc:
+            def screenshot(self):
+                calls.append(1)                        # the reference shows from the 4th shot on
+                return analogrun.elkrpc.Screen(128, 64, lit if len(calls) < 4 else bytes(128 * 8))
+        s = analogrun.Session.__new__(analogrun.Session)
+        s.out, s.refs, s.record_refs, s.rpc = d, d, False, Rpc()
+        out = io.StringIO()
+        with unittest.mock.patch.object(analogrun, 'OUT', out):
+            s.step('wait 0.1')
+            s.step('expect-screen r 5')
+        (ref, ms, since), = s.screen_waits
+        self.assertEqual(ref, 'r.bin')
+        self.assertTrue(500 <= ms < 2000, ms)          # three misses, about 0.2 s apart
+        self.assertGreaterEqual(since, ms)
+        self.assertRegex(out.getvalue(), r'matched r\.bin after %d ms \(%d ms after the step before ended\)'
+                         % (ms, since))
+        calls.clear()
+        with self.assertRaises(AssertionError):        # a miss is not timed
+            s.step('expect-screen r 0')
+        self.assertEqual(len(s.screen_waits), 1)
 
     def test_expect_screen_cols_option(self):
         w = 128

@@ -310,3 +310,50 @@ class StockTable(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Revision3(unittest.TestCase):
+    """rytmhealth 1.0 (key revision 3): 27-byte capabilities without the encoder count,
+    one held key, no turns. A stub answers as that firmware does."""
+
+    class Diag:
+        def __init__(self, caps):
+            self.caps, self.calls = caps, []
+
+        def call(self, make, *args, timeout=None):
+            self.calls.append((make, args))
+            if make is usb.req_caps:
+                return self.caps
+            session = args[0]
+            operation = args[1] if make in (usb.req_action, usb.req_key_status) else 0
+            state = 2 if make is usb.req_action else 0
+            return struct.pack('>IIBB', session, operation, state, 0) + bytes(16) + b'\0'
+
+    @staticmethod
+    def caps(revision=3, encoders=None):
+        p = struct.pack('>HBBB', revision, RYTM, 1, 74) + SUPPORTED[RYTM].to_bytes(16, 'big')
+        p += struct.pack('>HHH', 100, 250, 2000)
+        return p if encoders is None else p + bytes([encoders])
+
+    def test_keys_only(self):
+        diag = self.Diag(self.caps())
+        keys = usb.RemoteKeys(diag)
+        self.assertEqual((keys.revision, keys.max_held, keys.encoders), (3, 1, {}))
+        keys.tap('PLAY')
+        self.assertEqual(diag.calls[-1][0], usb.req_action)
+        sent = len(diag.calls)
+        with self.assertRaisesRegex(ValueError, 'no encoder turns'):
+            keys.turn('A', 1)
+        self.assertEqual(len(diag.calls), sent)          # nothing sent for the turn
+
+    def test_two_holds_refused(self):
+        keys = usb.RemoteKeys(self.Diag(self.caps()))
+        with self.assertRaisesRegex(ValueError, 'holds 1 key'):
+            usb.play_sequence(keys, usb.key_sequence('5+FUNC(RECORD)'))
+
+    def test_lengths_must_match_the_revision(self):
+        for payload in (self.caps(3, encoders=len(ENCODERS[RYTM])), self.caps(5),
+                        self.caps(4)):
+            with self.assertRaisesRegex(ValueError, 'unsupported key helper'):
+                usb.RemoteKeys(self.Diag(payload))
+        usb.RemoteKeys(self.Diag(self.caps(5, encoders=len(ENCODERS[RYTM]))))
